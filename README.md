@@ -1,4 +1,4 @@
-# Ascilith
+![Banner](assets/banner.png)
 
 > **Early Alpha (`v0.1.0`):** Ascilith is in active early development. Public APIs, shader layouts, and configuration structs are unstable and may change between alpha releases.
 
