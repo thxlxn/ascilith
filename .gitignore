@@ -1,0 +1,15 @@
+# Cargo build artifacts & library lockfile
+/target
+Cargo.lock
+
+# OS junk
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Editor / IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
