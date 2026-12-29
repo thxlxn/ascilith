@@ -1,3 +1,4 @@
+use crate::atlas::{DEFAULT_CELL_BG_FILL, DEFAULT_GLYPH_CONTRAST};
 use crate::camera::OrbitCamera;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3};
@@ -155,6 +156,10 @@ pub struct PostFxConfig {
     pub saturation: f32,
     /// Subtle RGB multiplier applied to low-luminance shadows when fog is enabled.
     pub cool_shadow_tint: Vec3,
+    /// Luminance-ramped tinted cell background fill strength in Hybrid ASCII mode (`0.0` = black cutouts).
+    pub cell_bg_fill: f32,
+    /// Foreground glyph luminance multiplier in Hybrid ASCII mode.
+    pub glyph_contrast: f32,
 }
 
 impl Default for PostFxConfig {
@@ -167,6 +172,8 @@ impl Default for PostFxConfig {
             vignette_strength: 0.34,
             saturation: 1.05,
             cool_shadow_tint: Vec3::new(0.96, 0.98, 1.03),
+            cell_bg_fill: DEFAULT_CELL_BG_FILL,
+            glyph_contrast: DEFAULT_GLYPH_CONTRAST,
         }
     }
 }
@@ -514,5 +521,12 @@ mod tests {
         assert_eq!(s.contrast_spike, 0.0);
         assert_eq!(s.tunnel_vision, 0.0);
         assert_eq!(s.blur_strength, 0.0);
+    }
+
+    #[test]
+    fn post_fx_hybrid_ascii_comfort_defaults() {
+        let p = PostFxConfig::default();
+        assert_eq!(p.cell_bg_fill, 0.62);
+        assert_eq!(p.glyph_contrast, 1.15);
     }
 }

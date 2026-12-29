@@ -1256,7 +1256,8 @@ impl Renderer {
             far: cam.far.max(cam.near + 0.1),
             glyph_jitter: 0.0,
             contrast_spike: 0.0,
-            _pad: [0.0; 2],
+            cell_bg_fill: cam.post_fx.cell_bg_fill.max(0.0),
+            glyph_contrast: cam.post_fx.glyph_contrast.max(0.0),
         };
         self.queue.write_buffer(
             &preview.ascii_params_buffer,
@@ -2064,6 +2065,8 @@ impl Renderer {
         self.atlas.params.far = frame_params.camera.far;
         self.atlas.params.glyph_jitter = frame_params.status_fx.glyph_jitter;
         self.atlas.params.contrast_spike = frame_params.status_fx.contrast_spike;
+        self.atlas.params.cell_bg_fill = frame_params.post_fx.cell_bg_fill.max(0.0);
+        self.atlas.params.glyph_contrast = frame_params.post_fx.glyph_contrast.max(0.0);
         self.queue.write_buffer(
             &self.ascii_params_buffer,
             0,

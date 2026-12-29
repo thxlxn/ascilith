@@ -9,8 +9,8 @@ struct AsciiParams {
     far: f32,
     glyph_jitter: f32,
     contrast_spike: f32,
-    pad0: f32,
-    pad1: f32,
+    cell_bg_fill: f32,
+    glyph_contrast: f32,
 };
 
 @group(0) @binding(0) var scene_tex: texture_2d<f32>;
@@ -91,24 +91,20 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let cell_size = vec2<u32>(params.cell_w, params.cell_h);
     let cell_id = px / cell_size;
     let cell_f = vec2<f32>(cell_id);
-    let center = vec2<i32>(cell_id * cell_size + cell_size / 2u);
+    let cell_origin = vec2<i32>(cell_id * cell_size);
+    let center = cell_origin + vec2<i32>(cell_size / 2u);
 
-    let q = max(vec2<i32>(cell_size / 4u), vec2<i32>(1));
-    let qx_odd = q.x | 1;
-    let qx_even = select(q.x, q.x + 1, (q.x & 1) != 0);
-    let qy_odd = q.y | 1;
-    let qy_even = select(q.y, q.y + 1, (q.y & 1) != 0);
-    let cell_min = clamp_coord(vec2<i32>(cell_id * cell_size), max_c);
-    let cell_max = clamp_coord(vec2<i32>(cell_id * cell_size + cell_size) - vec2<i32>(1), max_c);
-    let c0 = load_cell_color(center, cell_min, cell_max);
-    let c1 = load_cell_color(center + vec2<i32>(-qx_odd, -qy_odd), cell_min, cell_max);
-    let c2 = load_cell_color(center + vec2<i32>( qx_odd, -qy_even), cell_min, cell_max);
-    let c3 = load_cell_color(center + vec2<i32>(-qx_even,  qy_odd), cell_min, cell_max);
-    let c4 = load_cell_color(center + vec2<i32>( qx_even,  qy_even), cell_min, cell_max);
+    // 2x2 sub-cell box average across 4 symmetric quadrant points to reduce edge aliasing and boiling
+    let cell_min = clamp_coord(cell_origin, max_c);
+    let cell_max = clamp_coord(cell_origin + vec2<i32>(cell_size) - vec2<i32>(1), max_c);
+    let q_lo = vec2<i32>(cell_size / 4u);
+    let q_hi = vec2<i32>(cell_size) - vec2<i32>(1) - q_lo;
+    let c_tl = load_cell_color(cell_origin + vec2<i32>(q_lo.x, q_lo.y), cell_min, cell_max);
+    let c_tr = load_cell_color(cell_origin + vec2<i32>(q_hi.x, q_lo.y), cell_min, cell_max);
+    let c_bl = load_cell_color(cell_origin + vec2<i32>(q_lo.x, q_hi.y), cell_min, cell_max);
+    let c_br = load_cell_color(cell_origin + vec2<i32>(q_hi.x, q_hi.y), cell_min, cell_max);
 
-    let avg_col = (c0 * 2.0 + c1 + c2 + c3 + c4) / 6.0;
-    let peak_col = max(c0, max(max(c1, c2), max(c3, c4)));
-    var cell_color = mix(avg_col, peak_col, 0.30);
+    var cell_color = (c_tl + c_tr + c_bl + c_br) * 0.25;
 
     let cell_nm = load_nm(center, max_c);
     let cell_d = load_depth(center, max_c);
@@ -155,22 +151,25 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     let hot = smoothstep(0.24, 0.95, cell_luma);
 
+    // Restrict 4x4 Bayer dithering to dark/fog transition zones so brightly lit
+    // surfaces quantize cleanly without sparkling noise or glyph boiling.
     let max_ramp = f32(params.ramp_count - 1u);
     let continuous_idx = tone * 1.12 * max_ramp;
-    let ordered = floor(continuous_idx + bayer_dither(cell_id));
-    let varied = clamp(continuous_idx + (hash21(cell_f) - 0.5) * 1.7, 0.0, max_ramp);
-    let blend_v = smoothstep(1.8, 3.6, continuous_idx);
+    let dark_dither = 1.0 - smoothstep(0.06, 0.22, cell_luma);
+    let fog_dither = select(
+        0.0,
+        smoothstep(0.15, 0.55, cell_fog) * (1.0 - smoothstep(0.20, 0.40, cell_luma)),
+        fog_on,
+    );
+    let dither_weight = max(dark_dither, fog_dither);
+    let dither_offset = mix(0.5, bayer_dither(cell_id), dither_weight);
     let j_step = floor(params.time * 18.0);
-    var glyph_f = mix(ordered, varied, blend_v);
+    var glyph_f = floor(continuous_idx + dither_offset);
     if params.glyph_jitter > 0.0001 {
         let j_rand = hash21(cell_f + vec2<f32>(j_step * 0.37, j_step * 0.71)) - 0.5;
         glyph_f += j_rand * params.glyph_jitter * 6.0;
     }
     let glyph_idx = u32(clamp(glyph_f, 0.0, max_ramp));
-
-    let fog_dim = select(1.0, mix(1.0, 0.72, smoothstep(0.55, 1.0, cell_fog)), fog_on);
-    let ink = cell_color * mix(1.85, 2.40, hot) * fog_dim;
-    let backdrop = cell_color * mix(0.26, 0.06, hot) * mix(1.0, 0.45, cell_fog);
 
     var local = px % cell_size;
     if params.glyph_jitter > 0.0001 {
@@ -186,11 +185,21 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
     let atlas_coord = vec2<i32>(i32(glyph_idx * params.cell_w + local.x), i32(local.y));
-    let mask = textureLoad(atlas_tex, atlas_coord, 0).r;
+    let glyph_mask = textureLoad(atlas_tex, atlas_coord, 0).r;
+
+    let fog_dim = select(1.0, mix(1.0, 0.72, smoothstep(0.55, 1.0, cell_fog)), fog_on);
 
     if params.mode == 1u {
-        return vec4<f32>(ink * mask, 1.0);
+        // Heavy ASCII: classic dark-background terminal contrast (bg_strength = 0.0).
+        let heavy_ink = cell_color * mix(1.85, 2.40, hot) * fog_dim;
+        return vec4<f32>(heavy_ink * glyph_mask, 1.0);
     }
 
-    return vec4<f32>(mix(backdrop, ink, mask), 1.0);
+    // Hybrid ASCII (Mode 0): luminance-ramped tinted cell background fill.
+    let bg_strength = mix(0.0, params.cell_bg_fill, smoothstep(0.03, 0.25, cell_luma));
+    let bg_color = cell_color * bg_strength;
+    let fg_color = cell_color * params.glyph_contrast;
+    let out_rgb = mix(bg_color, fg_color, glyph_mask) * fog_dim;
+
+    return vec4<f32>(out_rgb, 1.0);
 }

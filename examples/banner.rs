@@ -857,6 +857,7 @@ impl GameApp for BannerApp {
             vignette_strength: 0.36,
             saturation: 1.08,
             cool_shadow_tint: Vec3::new(0.94, 0.98, 1.05),
+            ..PostFxConfig::default()
         };
         params.cutaway.enabled = false;
 

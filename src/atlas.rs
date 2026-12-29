@@ -18,9 +18,15 @@ pub const RAMP: &str = " .,:;-=+*xXSR8#%@";
 /// Default closest camera zoom used as the anchor for adaptive ASCII scaling.
 pub const DEFAULT_CLOSE_ZOOM: f32 = 0.45;
 /// Baseline ASCII scale at 1080p and [`DEFAULT_CLOSE_ZOOM`].
-pub const BASE_CLOSE_SCALE_1080P: f32 = 0.70;
+pub const BASE_CLOSE_SCALE_1080P: f32 = 0.80;
 /// Exponent controlling how rapidly cell size shrinks as camera zoom increases.
-pub const ZOOM_SCALE_EXPONENT: f32 = 0.42;
+pub const ZOOM_SCALE_EXPONENT: f32 = 0.36;
+/// Minimum default auto-scaled ASCII factor at 1.0 DPI (keeps auto-scaled cells at least `5×7` px).
+pub const MIN_AUTO_SCALE: f32 = 0.54;
+/// Default luminance-ramped tinted cell background fill strength in Hybrid ASCII mode.
+pub const DEFAULT_CELL_BG_FILL: f32 = 0.62;
+/// Default foreground glyph luminance multiplier in Hybrid ASCII mode.
+pub const DEFAULT_GLYPH_CONTRAST: f32 = 1.15;
 
 // 3x4 pixel micro-glyphs for sub-5x7 cells (4x5, 4x6, 5x6) leaving >= 1px right/bottom gutter.
 // Luminance sums increase strictly across all 17 slots of RAMP.
@@ -136,8 +142,10 @@ pub struct AsciiParams {
     pub glyph_jitter: f32,
     /// Optional status-effect contrast spike strength (`0.0` disabled).
     pub contrast_spike: f32,
-    /// Reserved 16-byte alignment padding.
-    pub _pad: [f32; 2],
+    /// Luminance-ramped tinted cell background fill strength in Hybrid ASCII mode.
+    pub cell_bg_fill: f32,
+    /// Foreground glyph luminance multiplier in Hybrid ASCII mode.
+    pub glyph_contrast: f32,
 }
 
 /// Cached multi-resolution `R8Unorm` glyph ramp atlas for the world ASCII pass.
@@ -334,7 +342,7 @@ impl FontAtlas {
         let zoom_factor = (DEFAULT_CLOSE_ZOOM / z).powf(ZOOM_SCALE_EXPONENT);
         let raw = BASE_CLOSE_SCALE_1080P * res_curve * zoom_factor;
         let dpi = (dpi_scale as f32).clamp(1.0, 2.5);
-        let min_scale = 0.38 * dpi.powf(0.40);
+        let min_scale = MIN_AUTO_SCALE * dpi.powf(0.40);
         raw.clamp(min_scale, 3.5)
     }
 
@@ -381,7 +389,8 @@ impl FontAtlas {
             far: 140.0,
             glyph_jitter: 0.0,
             contrast_spike: 0.0,
-            _pad: [0.0; 2],
+            cell_bg_fill: DEFAULT_CELL_BG_FILL,
+            glyph_contrast: DEFAULT_GLYPH_CONTRAST,
         };
 
         let cache = vec![((cell_w, cell_h), view.clone())];
@@ -554,22 +563,22 @@ mod tests {
     #[test]
     fn auto_scale_and_cell_dims_across_resolutions() {
         let s1080 = FontAtlas::compute_auto_scale_for_zoom(1920, 1080, 1.0, 0.45);
-        assert_eq!(FontAtlas::scaled_cell_dims(s1080), (7, 9));
+        assert_eq!(FontAtlas::scaled_cell_dims(s1080), (8, 10));
 
         let s1440 = FontAtlas::compute_auto_scale_for_zoom(2560, 1440, 1.0, 0.45);
-        assert_eq!(FontAtlas::scaled_cell_dims(s1440), (9, 12));
+        assert_eq!(FontAtlas::scaled_cell_dims(s1440), (11, 14));
 
         let s720 = FontAtlas::compute_auto_scale_for_zoom(1280, 720, 1.0, 0.45);
-        assert_eq!(FontAtlas::scaled_cell_dims(s720), (5, 7));
+        assert_eq!(FontAtlas::scaled_cell_dims(s720), (6, 8));
 
         let s4k = FontAtlas::compute_auto_scale_for_zoom(3840, 2160, 1.0, 0.45);
-        assert_eq!(FontAtlas::scaled_cell_dims(s4k), (14, 18));
+        assert_eq!(FontAtlas::scaled_cell_dims(s4k), (16, 21));
 
         let zooms = [0.45_f32, 1.0, 1.8, 2.8];
         for (w, h, far_dims) in [
-            (1920, 1080, (4, 5)),
-            (1280, 720, (4, 5)),
-            (2560, 1440, (4, 6)),
+            (1920, 1080, (5, 7)),
+            (1280, 720, (5, 7)),
+            (2560, 1440, (6, 7)),
         ] {
             let mut prev_s = f32::INFINITY;
             let mut prev_d = (u32::MAX, u32::MAX);
@@ -578,6 +587,7 @@ mod tests {
                 let d = FontAtlas::scaled_cell_dims(s);
                 assert!(s <= prev_s + 1e-6);
                 assert!(d.0 <= prev_d.0 && d.1 <= prev_d.1);
+                assert!(d.1 >= 7, "default auto-scaled cell height {d:?} should stay >= 7px");
                 prev_s = s;
                 prev_d = d;
             }

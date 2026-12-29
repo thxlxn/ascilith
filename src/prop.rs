@@ -549,6 +549,7 @@ fn append_mesh_primitives(
 
     let m3 = Mat3::from_mat4(global_mat);
     let det = m3.determinant();
+    let flip_winding = det.is_finite() && det < 0.0;
     let normal_mat = if det.is_finite() && det.abs() > 1e-8 {
         m3.inverse().transpose()
     } else {
@@ -611,6 +612,12 @@ fn append_mesh_primitives(
         if idx_count == 0 {
             vertices.truncate(base_vert as usize);
             continue;
+        }
+
+        if flip_winding {
+            for tri in indices[idx_start as usize..].as_chunks_mut::<3>().0 {
+                tri.swap(1, 2);
+            }
         }
 
         if !has_normals {
@@ -754,6 +761,8 @@ fn extract_scene_data(doc: &gltf::Document, buffers: &[gltf::buffer::Data]) -> E
         }
     }
 
+    let (indices, submeshes) = merge_submeshes_by_material(indices, submeshes, default_mat_idx + 1);
+
     let bounds = if aabb_min.is_finite() && aabb_max.is_finite() {
         PropBounds {
             min: aabb_min,
@@ -773,6 +782,52 @@ fn extract_scene_data(doc: &gltf::Document, buffers: &[gltf::buffer::Data]) -> E
         markers,
         bounds,
     }
+}
+
+/// Coalesces multi-node primitive index ranges by material index so large hierarchical `.glb`
+/// scenes issue one draw call per unique material rather than one per node primitive.
+fn merge_submeshes_by_material(
+    indices: Vec<u32>,
+    submeshes: Vec<PropSubMesh>,
+    material_slots: usize,
+) -> (Vec<u32>, Vec<PropSubMesh>) {
+    if submeshes.len() <= 1 {
+        return (indices, submeshes);
+    }
+
+    let mut counts = vec![0usize; material_slots];
+    for sub in &submeshes {
+        if let Some(slot) = counts.get_mut(sub.material_index) {
+            *slot += sub.index_count as usize;
+        }
+    }
+
+    let mut buckets: Vec<Vec<u32>> = counts.into_iter().map(Vec::with_capacity).collect();
+    for sub in &submeshes {
+        let start = sub.index_start as usize;
+        let end = start + sub.index_count as usize;
+        if let Some(bucket) = buckets.get_mut(sub.material_index) {
+            bucket.extend_from_slice(&indices[start..end]);
+        }
+    }
+
+    let mut packed_indices = Vec::with_capacity(indices.len());
+    let mut merged = Vec::new();
+    for (material_index, bucket) in buckets.into_iter().enumerate() {
+        if bucket.is_empty() {
+            continue;
+        }
+        let index_start = packed_indices.len() as u32;
+        let index_count = bucket.len() as u32;
+        packed_indices.extend_from_slice(&bucket);
+        merged.push(PropSubMesh {
+            index_start,
+            index_count,
+            material_index,
+        });
+    }
+
+    (packed_indices, merged)
 }
 
 fn create_material_bind_group(
@@ -1423,5 +1478,112 @@ mod tests {
 
         assert!(extracted.markers.iter().all(|m| m.name != "room_geo"));
         assert!(extracted.markers.iter().all(|m| m.name != "wall-colonly"));
+    }
+
+    #[test]
+    fn gltf_applies_nested_node_transforms_and_batches_materials() {
+        let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let raw_bytes: Vec<u8> = bytemuck::cast_slice(&positions).to_vec();
+        let byte_len = raw_bytes.len();
+        // Parent rotates +90 deg around Y (x->-z, z->x) and translates (10, 2, 0).
+        // Child A translates (0, 0, 0) with scale 2 and mat 0.
+        // Child B translates (3, 0, 0) and mat 1.
+        // Root C translates (-5, 0, 4) and mat 0 -> should batch with Child A into one mat 0 submesh.
+        let half_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        let json = format!(
+            r#"{{
+                "asset": {{ "version": "2.0" }},
+                "scene": 0,
+                "scenes": [{{ "nodes": [0, 3] }}],
+                "nodes": [
+                    {{ "name": "parent", "translation": [10.0, 2.0, 0.0], "rotation": [0.0, {half_sqrt2}, 0.0, {half_sqrt2}], "children": [1, 2] }},
+                    {{ "name": "child_a", "mesh": 0, "scale": [2.0, 2.0, 2.0] }},
+                    {{ "name": "child_b", "mesh": 1, "translation": [3.0, 0.0, 0.0] }},
+                    {{ "name": "root_c", "mesh": 0, "translation": [-5.0, 0.0, 4.0] }}
+                ],
+                "materials": [
+                    {{ "name": "mat_a" }},
+                    {{ "name": "mat_b" }}
+                ],
+                "meshes": [
+                    {{ "primitives": [{{ "attributes": {{ "POSITION": 0 }}, "material": 0 }}] }},
+                    {{ "primitives": [{{ "attributes": {{ "POSITION": 0 }}, "material": 1 }}] }}
+                ],
+                "buffers": [{{ "byteLength": {byte_len} }}],
+                "bufferViews": [{{ "buffer": 0, "byteOffset": 0, "byteLength": {byte_len} }}],
+                "accessors": [{{
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "count": 3,
+                    "type": "VEC3",
+                    "min": [0.0, 0.0, 0.0],
+                    "max": [1.0, 1.0, 0.0]
+                }}]
+            }}"#
+        );
+
+        let doc = gltf::Gltf::from_slice(json.as_bytes())
+            .expect("valid gltf json")
+            .document;
+        let buffers = vec![gltf::buffer::Data(raw_bytes)];
+        let extracted = extract_scene_data(&doc, &buffers);
+
+        assert_eq!(extracted.vertices.len(), 9);
+        assert_eq!(extracted.indices.len(), 9);
+        // 3 mesh nodes across 2 materials -> merged into 2 submeshes
+        assert_eq!(extracted.submeshes.len(), 2);
+        assert_eq!(extracted.submeshes[0].material_index, 0);
+        assert_eq!(extracted.submeshes[0].index_count, 6);
+        assert_eq!(extracted.submeshes[1].material_index, 1);
+        assert_eq!(extracted.submeshes[1].index_count, 3);
+
+        // Child A vertex[1] was local (1,0,0) -> scaled (2,0,0) -> rot +90Y (0,0,-2) -> + (10,2,0) = (10, 2, -2)
+        let p_a1 = Vec3::from_array(extracted.vertices[1].position);
+        assert!((p_a1 - Vec3::new(10.0, 2.0, -2.0)).length() < 1e-4, "got {p_a1}");
+
+        // Child B vertex[0] was local (0,0,0) + child trans (3,0,0) -> rot +90Y (0,0,-3) -> + (10,2,0) = (10, 2, -3)
+        let p_b0 = Vec3::from_array(extracted.vertices[3].position);
+        assert!((p_b0 - Vec3::new(10.0, 2.0, -3.0)).length() < 1e-4, "got {p_b0}");
+    }
+
+    #[test]
+    fn gltf_flips_winding_for_negative_scale_nodes() {
+        let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let raw_bytes: Vec<u8> = bytemuck::cast_slice(&positions).to_vec();
+        let byte_len = raw_bytes.len();
+        let json = format!(
+            r#"{{
+                "asset": {{ "version": "2.0" }},
+                "scene": 0,
+                "scenes": [{{ "nodes": [0] }}],
+                "nodes": [
+                    {{ "name": "mirrored", "mesh": 0, "scale": [-1.0, 1.0, 1.0] }}
+                ],
+                "meshes": [
+                    {{ "primitives": [{{ "attributes": {{ "POSITION": 0 }} }}] }}
+                ],
+                "buffers": [{{ "byteLength": {byte_len} }}],
+                "bufferViews": [{{ "buffer": 0, "byteOffset": 0, "byteLength": {byte_len} }}],
+                "accessors": [{{
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "count": 3,
+                    "type": "VEC3",
+                    "min": [0.0, 0.0, 0.0],
+                    "max": [1.0, 1.0, 0.0]
+                }}]
+            }}"#
+        );
+
+        let doc = gltf::Gltf::from_slice(json.as_bytes())
+            .expect("valid gltf json")
+            .document;
+        let buffers = vec![gltf::buffer::Data(raw_bytes)];
+        let extracted = extract_scene_data(&doc, &buffers);
+
+        // Winding swapped (0, 2, 1) so mirrored triangle stays CCW facing +Z
+        assert_eq!(extracted.indices, vec![0, 2, 1]);
+        let n = Vec3::from_array(extracted.vertices[0].normal);
+        assert!((n - Vec3::Z).length() < 1e-4, "expected +Z normal, got {n}");
     }
 }
