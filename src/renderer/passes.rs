@@ -25,6 +25,7 @@ pub(crate) struct SkinnedGroupSlice {
 pub(crate) struct ShadowPassInputs<'a> {
     pub shadow: &'a ShadowResources,
     pub pipelines: &'a Pipelines,
+    pub dir_shadow_active: bool,
     pub active_point_shadows: usize,
     pub active_spot_shadows: usize,
     pub static_draws: &'a [StaticMeshDraw<'a>],
@@ -188,6 +189,26 @@ pub(crate) fn run_shadow_pass(
     inputs: &ShadowPassInputs<'_>,
 ) -> u32 {
     let mut draws = 0u32;
+
+    if inputs.dir_shadow_active {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("shadow_dir_pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &inputs.shadow.dir_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        draws += record_shadow_geometry(&mut pass, &inputs.shadow.dir_bg, inputs);
+    }
+
     let point_layers = inputs.active_point_shadows * 6;
     for layer in 0..point_layers {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -395,25 +416,38 @@ pub(crate) fn run_post_passes(
     targets: &FrameTargets,
     pipelines: &Pipelines,
     frame_view: &wgpu::TextureView,
+    run_ascii: bool,
 ) -> u32 {
-    // Pass 2: Geometry-Aware ASCII -> HDR buffer
-    run_fullscreen_pass(
-        encoder,
-        "ascii_pass",
-        &targets.ascii_view,
-        &pipelines.ascii,
-        targets.ascii_bg(),
-    );
+    let mut draws = 0u32;
 
-    // Pass 3: Bloom extract + 2x separable Gaussian blur
+    if run_ascii {
+        // Optional visor/camera effect: Geometry-Aware ASCII -> HDR buffer
+        run_fullscreen_pass(
+            encoder,
+            "ascii_pass",
+            &targets.ascii_view,
+            &pipelines.ascii,
+            targets.ascii_bg(),
+        );
+        draws += 1;
+    }
+
+    // HDR Bloom extract (half-res 4-tap downsample) + 3x separable Gaussian blur
+    let extract_bg = if run_ascii {
+        &targets.extract_ascii_bg
+    } else {
+        &targets.extract_scene_bg
+    };
     run_fullscreen_pass(
         encoder,
         "bloom_extract",
         &targets.bloom_a_view,
         &pipelines.extract,
-        &targets.extract_bg,
+        extract_bg,
     );
-    for _ in 0..2 {
+    draws += 1;
+
+    for _ in 0..3 {
         run_fullscreen_pass(
             encoder,
             "bloom_blur_h",
@@ -428,18 +462,25 @@ pub(crate) fn run_post_passes(
             &pipelines.blur_v,
             &targets.blur_v_bg,
         );
+        draws += 2;
     }
 
-    // Pass 4: Composite + ACES tone map -> swapchain
+    // Composite + ACES filmic tonemap + color grading + subtle grit -> swapchain
+    let composite_bg = if run_ascii {
+        &targets.composite_ascii_bg
+    } else {
+        &targets.composite_scene_bg
+    };
     run_fullscreen_pass(
         encoder,
         "composite_pass",
         frame_view,
         &pipelines.composite,
-        &targets.composite_bg,
+        composite_bg,
     );
+    draws += 1;
 
-    7
+    draws
 }
 
 pub(crate) fn run_ui_pass(

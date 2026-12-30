@@ -730,6 +730,7 @@ impl GameApp for BannerApp {
         if dev_shaders.is_dir() {
             renderer.set_shader_dir(Some(dev_shaders));
         }
+        renderer.set_ascii_enabled(true);
 
         let scene = build_banner_scene(renderer);
         renderer.set_shadow_boxes(&scene.ao_boxes);
@@ -848,6 +849,10 @@ impl GameApp for BannerApp {
             key_color: Vec3::new(0.045, 0.058, 0.075),
             rim_color: Vec3::new(0.10, 0.16, 0.21),
             los_enabled: false,
+            fog_density: 0.0,
+            radial_fog_mix: 1.0,
+            ambient_strength: 1.0,
+            ..EnvironmentConfig::default()
         };
         params.post_fx = PostFxConfig {
             exposure: 0.98,

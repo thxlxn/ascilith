@@ -10,8 +10,8 @@ use crate::light::{PointLight, MAX_POINT_LIGHTS};
 use crate::mesh::{StaticDrawInstanceRaw, StaticMeshDraw};
 use crate::prop::{PropBounds, PropDraw, PropInstanceRaw, PropModel};
 use crate::renderer::targets::{
-    create_scene_bind_group, create_skinned_instance_bind_group, FrameTargets, Layouts,
-    ShadowResources, TargetBuffers, SHADOW_FAR, SHADOW_NEAR,
+    create_scene_bind_group, create_skinned_instance_bind_group, is_srgb_format, FrameTargets,
+    Layouts, ShadowResources, TargetBuffers, SHADOW_FAR, SHADOW_NEAR,
 };
 use crate::renderer::{
     CameraOverride, InteriorVolume, PostFxConfig, SceneUniforms, MAX_INTERIOR_VOLUMES,
@@ -59,11 +59,16 @@ impl PreviewCamera {
             fov_deg: 36.0,
             near: 0.05,
             far: 80.0,
-            clear_color: Vec3::new(0.012, 0.018, 0.026),
+            clear_color: Vec3::new(0.012, 0.016, 0.020),
             post_fx: PostFxConfig {
-                vignette_strength: 0.16,
-                bloom_gain: 0.48,
-                exposure: 1.05,
+                vignette_strength: 0.0,
+                bloom_gain: 0.28,
+                exposure: 1.12,
+                black_crush: 0.0,
+                contrast: 1.04,
+                midtone_desaturation: 0.0,
+                grain: 0.0,
+                bayer_dither: false,
                 ..PostFxConfig::default()
             },
         }
@@ -286,8 +291,11 @@ impl PreviewTarget {
         let init_post = crate::renderer::PostUniforms::from_frame(
             &PostFxConfig::default(),
             &crate::renderer::StatusFxConfig::default(),
-            0,
             2,
+            2,
+            0.0,
+            is_srgb_format(format),
+            true,
         );
         let post_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("preview_post_uniforms"),

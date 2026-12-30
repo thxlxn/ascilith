@@ -327,6 +327,7 @@ impl GameApp for DemoApp {
         if dev_shaders.is_dir() {
             renderer.set_shader_dir(Some(dev_shaders));
         }
+        renderer.set_ascii_enabled(true);
 
         let room = build_demo_room(renderer);
         renderer.set_shadow_boxes(&room.ao_boxes);

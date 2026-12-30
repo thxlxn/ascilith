@@ -18,7 +18,9 @@ pub struct PointLight {
     pub pos_radius: [f32; 4],
     /// `rgb` = linear HDR color, `w` = radial fog clear radius.
     pub color_fog: [f32; 4],
-    /// `x` = cast shadows (`0.0`/`1.0`), `y` = fog pocket strength (`0..1`), `zw` = reserved.
+    /// `x` = cast shadows (`0.0`/`1.0`), `y` = fog pocket strength (`0..1`),
+    /// `z` = optional spotlight shadow near-plane override (`> 0.0` overrides default `SHADOW_NEAR`),
+    /// `w` = reserved.
     pub params: [f32; 4],
     /// Normalized spotlight forward direction (`[0; 3]` for omnidirectional point lights).
     pub direction: [f32; 3],
@@ -85,6 +87,26 @@ impl PointLight {
         self.fog_cone_length = cone_length.max(0.0);
         self.params[1] = strength.clamp(0.0, 1.0);
         self
+    }
+
+    /// Overrides the near clipping plane distance used when rendering this spotlight's shadow map.
+    ///
+    /// Useful for body-mounted flashlights so the wearer's own torso or weapon receiver right in
+    /// front of the emitter does not occlude the entire beam while still casting shadows from
+    /// world and character geometry further downrange.
+    pub fn with_shadow_near(mut self, near: f32) -> Self {
+        self.params[2] = near.max(0.0);
+        self
+    }
+
+    /// Optional spotlight shadow near-plane override (`None` falls back to renderer default).
+    pub fn shadow_near_override(&self) -> Option<f32> {
+        let v = self.params[2];
+        if v.is_finite() && v > 0.005 {
+            Some(v)
+        } else {
+            None
+        }
     }
 
     /// World-space light position.

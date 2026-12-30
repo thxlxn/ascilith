@@ -1,9 +1,10 @@
 struct PostUniforms {
     bloom_exposure: vec4<f32>, // x = threshold, y = knee, z = bloom_gain, w = exposure
-    grade_params: vec4<f32>,   // x = vignette_strength, y = saturation
-    shadow_tint: vec4<f32>,    // rgb = cool_shadow_tint
-    status: vec4<f32>,         // x = contrast_spike, y = tunnel_vision, z = blur_strength
-    mode_flags: vec4<u32>,     // x = mode, y = flags
+    grade_params: vec4<f32>,   // x = vignette_strength, y = saturation, z = black_crush, w = contrast
+    shadow_tint: vec4<f32>,    // rgb = cool_shadow_tint, w = midtone_desaturation
+    status: vec4<f32>,         // x = contrast_spike, y = tunnel_vision, z = blur_strength, w = elapsed_time
+    grit_params: vec4<f32>,    // x = grain, y = bayer_dither (0/1), z = target_is_srgb (0/1), w = 0.0
+    mode_flags: vec4<u32>,     // x = mode, y = flags, z = ascii_bypass (0/1), w = 0
 };
 
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
@@ -17,6 +18,13 @@ var<private> BLUR_WEIGHTS: array<f32, 5> = array<f32, 5>(
     0.1216216,
     0.054054,
     0.016216,
+);
+
+var<private> BAYER4: array<f32, 16> = array<f32, 16>(
+     0.0,  8.0,  2.0, 10.0,
+    12.0,  4.0, 14.0,  6.0,
+     3.0, 11.0,  1.0,  9.0,
+    15.0,  7.0, 13.0,  5.0,
 );
 
 struct VsOut {
@@ -34,22 +42,33 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
     return out;
 }
 
-@fragment
-fn fs_extract(in: VsOut) -> @location(0) vec4<f32> {
-    let c = textureSample(src_tex, lin_sampler, in.uv).rgb;
+fn soft_threshold(c: vec3<f32>, threshold: f32, knee: f32) -> vec3<f32> {
     let br = max(c.r, max(c.g, c.b));
-    let threshold = post.bloom_exposure.x;
-    let knee = max(post.bloom_exposure.y, 0.0001);
     let soft = clamp(br - threshold + knee, 0.0, 2.0 * knee);
     let soft_contrib = (soft * soft) / (4.0 * knee + 0.0001);
     let contrib = max(soft_contrib, br - threshold) / max(br, 0.0001);
-    return vec4<f32>(c * max(contrib, 0.0), 1.0);
+    return min(c * max(contrib, 0.0), vec3<f32>(12.0));
+}
+
+@fragment
+fn fs_extract(in: VsOut) -> @location(0) vec4<f32> {
+    // 4-tap bilinear box downsample into half-res bloom target to suppress firefly flicker
+    let dims = vec2<f32>(textureDimensions(src_tex));
+    let half_px = vec2<f32>(0.5) / max(dims, vec2<f32>(1.0));
+    let threshold = post.bloom_exposure.x;
+    let knee = max(post.bloom_exposure.y, 0.0001);
+
+    let c0 = soft_threshold(textureSample(src_tex, lin_sampler, in.uv + vec2<f32>(-half_px.x, -half_px.y)).rgb, threshold, knee);
+    let c1 = soft_threshold(textureSample(src_tex, lin_sampler, in.uv + vec2<f32>( half_px.x, -half_px.y)).rgb, threshold, knee);
+    let c2 = soft_threshold(textureSample(src_tex, lin_sampler, in.uv + vec2<f32>(-half_px.x,  half_px.y)).rgb, threshold, knee);
+    let c3 = soft_threshold(textureSample(src_tex, lin_sampler, in.uv + vec2<f32>( half_px.x,  half_px.y)).rgb, threshold, knee);
+    return vec4<f32>((c0 + c1 + c2 + c3) * 0.25, 1.0);
 }
 
 @fragment
 fn fs_blur_h(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<f32>(textureDimensions(src_tex));
-    let spread = 1.65 * (1.0 + max(post.status.z, 0.0) * 0.60);
+    let spread = 1.85 * (1.0 + max(post.status.z, 0.0) * 0.55);
     let step_x = spread / max(dims.x, 1.0);
     var acc = textureSample(src_tex, lin_sampler, in.uv).rgb * BLUR_WEIGHTS[0];
     for (var i = 1; i < 5; i++) {
@@ -63,7 +82,7 @@ fn fs_blur_h(in: VsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_blur_v(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<f32>(textureDimensions(src_tex));
-    let spread = 1.65 * (1.0 + max(post.status.z, 0.0) * 0.60);
+    let spread = 1.85 * (1.0 + max(post.status.z, 0.0) * 0.55);
     let step_y = spread / max(dims.y, 1.0);
     var acc = textureSample(src_tex, lin_sampler, in.uv).rgb * BLUR_WEIGHTS[0];
     for (var i = 1; i < 5; i++) {
@@ -81,6 +100,36 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
     let d = 0.59;
     let e = 0.14;
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn lin_to_srgb_ch(v: f32) -> f32 {
+    let c = clamp(v, 0.0, 1.0);
+    if c <= 0.0031308 {
+        return c * 12.92;
+    }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+fn srgb_to_lin_ch(v: f32) -> f32 {
+    let c = clamp(v, 0.0, 1.0);
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn lin_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(lin_to_srgb_ch(rgb.r), lin_to_srgb_ch(rgb.g), lin_to_srgb_ch(rgb.b));
+}
+
+fn srgb_to_lin(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(srgb_to_lin_ch(rgb.r), srgb_to_lin_ch(rgb.g), srgb_to_lin_ch(rgb.b));
+}
+
+fn grain_hash(px: vec2<f32>, frame_seed: f32) -> f32 {
+    let p3 = fract(vec3<f32>(px.x, px.y, frame_seed) * vec3<f32>(0.1031, 0.1030, 0.0973));
+    let q = p3 + dot(p3, p3.yzx + vec3<f32>(33.33));
+    return fract((q.x + q.y) * q.z);
 }
 
 @fragment
@@ -109,41 +158,93 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let fog_on = (post.mode_flags.y & 1u) != 0u;
-    let exposure = select(post.bloom_exposure.w * (1.02 / 0.94), post.bloom_exposure.w, fog_on);
-    let bloom_gain = select(post.bloom_exposure.z * (0.58 / 0.62), post.bloom_exposure.z, fog_on);
-    var hdr = (base + glow * bloom_gain) * exposure;
+    let exposure = post.bloom_exposure.w;
+    let bloom_gain = post.bloom_exposure.z;
+    var hdr = max(base + glow * bloom_gain, vec3<f32>(0.0)) * exposure;
 
     if post.status.x > 0.0001 {
         let pivot = 0.18;
         let power = 1.0 + post.status.x * 0.85;
-        hdr = pow(max(hdr, vec3<f32>(0.0)) / pivot, vec3<f32>(power)) * pivot;
+        hdr = pow(hdr / pivot, vec3<f32>(power)) * pivot;
     }
 
     if fog_on {
         let lum = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
-        hdr *= mix(post.shadow_tint.rgb, vec3<f32>(1.0), smoothstep(0.02, 0.35, lum));
+        hdr *= mix(post.shadow_tint.rgb, vec3<f32>(1.0), smoothstep(0.015, 0.32, lum));
     }
 
+    // Soft radial edge vignette leaving the screen center completely clean
     let centered = in.uv * 2.0 - 1.0;
-    let vig_str = select(post.grade_params.x * (0.26 / 0.34), post.grade_params.x, fog_on);
-    let vig = 1.0 - dot(centered, centered) * vig_str;
-    hdr *= clamp(vig, 0.35, 1.0);
+    let rad_dist = length(centered);
+    let vig_str = clamp(post.grade_params.x, 0.0, 1.2);
+    let vig = 1.0 - smoothstep(0.32, 1.55, rad_dist) * vig_str;
+    hdr *= clamp(vig, 0.25, 1.0);
 
     if post.status.y > 0.0001 {
-        let dist = length(centered);
         let tv = clamp(post.status.y, 0.0, 1.0);
         let inner = mix(1.35, 0.28, tv);
         let outer = inner + mix(0.45, 0.32, tv);
-        let tunnel_mask = 1.0 - smoothstep(inner, outer, dist);
+        let tunnel_mask = 1.0 - smoothstep(inner, outer, rad_dist);
         hdr *= mix(1.0, tunnel_mask, tv);
     }
 
-    let mapped = aces_tonemap(hdr);
-    let m_lum = dot(mapped, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let final_col = clamp(
-        mix(vec3<f32>(m_lum), mapped, post.grade_params.y),
-        vec3<f32>(0.0),
-        vec3<f32>(1.0),
-    );
-    return vec4<f32>(final_col, 1.0);
+    // 1. ACES filmic tonemapping (linear)
+    let mapped_lin = aces_tonemap(hdr);
+
+    // 2. Perceptual color grading: slightly crushed blacks, lifted contrast, cold desaturated midtones
+    //    while preserving vivid saturated colored lights (red/green/orange/cyan)
+    var srgb = lin_to_srgb(mapped_lin);
+
+    let crush = clamp(post.grade_params.z, 0.0, 0.12);
+    if crush > 0.0001 {
+        srgb = max(srgb - vec3<f32>(crush), vec3<f32>(0.0)) / max(1.0 - crush, 0.001);
+    }
+
+    let contrast = max(post.grade_params.w, 0.5);
+    if abs(contrast - 1.0) > 0.001 {
+        srgb = clamp((srgb - vec3<f32>(0.42)) * contrast + vec3<f32>(0.42), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    let midtone_desat = clamp(post.shadow_tint.w, 0.0, 1.0);
+    if midtone_desat > 0.001 {
+        let max_c = max(srgb.r, max(srgb.g, srgb.b));
+        let min_c = min(srgb.r, min(srgb.g, srgb.b));
+        let chroma = (max_c - min_c) / max(max_c, 0.001);
+        // Protect vivid colored lights/emissives while desaturating concrete/fog/steel midtones
+        let chroma_protect = smoothstep(0.18, 0.58, chroma);
+        let desat_amt = midtone_desat * (1.0 - chroma_protect * 0.88);
+        let srgb_lum = dot(srgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let cold_neutral = vec3<f32>(srgb_lum) * vec3<f32>(0.96, 0.99, 0.97);
+        srgb = mix(srgb, cold_neutral, clamp(desat_amt, 0.0, 1.0));
+    }
+
+    let sat = post.grade_params.y;
+    if abs(sat - 1.0) > 0.001 {
+        let g_lum = dot(srgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        srgb = clamp(mix(vec3<f32>(g_lum), srgb, sat), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    // 3. Subtle grit finish: animated 24Hz film grain + light 4x4 Bayer dithering against 8-bit fog banding
+    let grain_amp = post.grit_params.x;
+    if grain_amp > 0.0001 {
+        let step_t = floor(post.status.w * 24.0);
+        let px_xy = floor(in.pos.xy);
+        let n1 = grain_hash(px_xy, step_t);
+        let n2 = grain_hash(px_xy + vec2<f32>(19.3, 47.1), step_t + 1.0);
+        let tri_noise = (n1 + n2) - 1.0; // zero-mean triangular [-1, 1]
+        let cur_lum = dot(srgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let grain_mask = smoothstep(0.01, 0.14, cur_lum) * (1.0 - smoothstep(0.75, 1.0, cur_lum) * 0.55);
+        srgb += vec3<f32>(tri_noise * grain_amp * grain_mask);
+    }
+
+    if post.grit_params.y > 0.5 {
+        let px = vec2<u32>(in.pos.xy);
+        let b_idx = (px.y & 3u) * 4u + (px.x & 3u);
+        let dither = ((BAYER4[b_idx] + 0.5) / 16.0 - 0.5) * (1.25 / 255.0);
+        srgb += vec3<f32>(dither);
+    }
+
+    srgb = clamp(srgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let out_rgb = select(srgb, srgb_to_lin(srgb), post.grit_params.z > 0.5);
+    return vec4<f32>(out_rgb, 1.0);
 }

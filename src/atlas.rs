@@ -382,8 +382,8 @@ impl FontAtlas {
             cell_w,
             cell_h,
             ramp_count,
-            mode: 0,
-            flags: 3, // Fog ON + subtle lit-edge accent ON
+            mode: 2, // Raw 3D by default (ascii.wgsl bypassed until toggled as visor/camera effect)
+            flags: 3, // Fog ON + subtle lit-edge accent ON when ASCII visor is toggled
             time: 0.0,
             near: 0.1,
             far: 140.0,

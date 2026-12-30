@@ -121,7 +121,7 @@ fn build_shadow_pipelines(
         stencil: wgpu::StencilState::default(),
         bias: wgpu::DepthBiasState {
             constant: 2,
-            slope_scale: 1.5,
+            slope_scale: 2.0,
             clamp: 0.0,
         },
     });

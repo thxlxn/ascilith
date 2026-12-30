@@ -4,10 +4,11 @@ mod pipelines;
 pub(crate) mod targets;
 
 pub use config::{
-    CameraOverride, CutawayConfig, EnvironmentConfig, FrameParams, FrameStats, InteriorVolume,
-    PostFxConfig, StatusFxConfig, MAX_CUTAWAY_GROUPS, MAX_INTERIOR_VOLUMES,
+    AtmosphereConfig, CameraOverride, CutawayConfig, EnvironmentConfig, FrameParams, FrameStats,
+    InteriorVolume, PostFxConfig, StatusFxConfig, MAX_CUTAWAY_GROUPS, MAX_INTERIOR_VOLUMES,
 };
 pub(crate) use config::{pack_cutaway_flags, PostUniforms, SceneFrameData, SceneUniforms};
+pub use targets::{DIR_SHADOW_SIZE, POINT_SHADOW_SIZE, SPOT_SHADOW_SIZE};
 
 use crate::atlas::{FontAtlas, FontSource};
 use crate::camera::{aabb_intersects_frustum, extract_frustum_planes};
@@ -35,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use targets::{
     create_scene_bind_group, create_skinned_instance_bind_group, create_vfx_bind_group,
-    FrameTargets, Layouts, ShadowResources, TargetBuffers, MAX_SHADOW_POINT_LIGHTS,
+    is_srgb_format, FrameTargets, Layouts, ShadowResources, TargetBuffers, MAX_SHADOW_POINT_LIGHTS,
     MAX_SHADOW_SPOT_LIGHTS, SHADOW_FAR, SHADOW_NEAR,
 };
 use wgpu::util::DeviceExt;
@@ -135,8 +136,52 @@ struct PreparedShadowLights {
     active_point_shadows: usize,
     active_spot_shadows: usize,
     spot_shadow_vp: [[[f32; 4]; 4]; MAX_SHADOW_SPOT_LIGHTS],
-    shadow_spheres: [(Vec3, f32); MAX_SHADOW_POINT_LIGHTS + MAX_SHADOW_SPOT_LIGHTS],
+    shadow_spheres: [(Vec3, f32); MAX_SHADOW_POINT_LIGHTS + MAX_SHADOW_SPOT_LIGHTS + 1],
     shadow_sphere_count: usize,
+}
+
+fn orthographic_rh_zo(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
+    let inv_w = 1.0 / (right - left);
+    let inv_h = 1.0 / (top - bottom);
+    let inv_d = 1.0 / (far - near);
+    Mat4::from_cols_array_2d(&[
+        [2.0 * inv_w, 0.0, 0.0, 0.0],
+        [0.0, 2.0 * inv_h, 0.0, 0.0],
+        [0.0, 0.0, -inv_d, 0.0],
+        [
+            -(right + left) * inv_w,
+            -(top + bottom) * inv_h,
+            -near * inv_d,
+            1.0,
+        ],
+    ])
+}
+
+fn compute_dir_shadow_vp(key_dir: Vec3, focus_pos: Vec3, half_extent: f32) -> [[f32; 4]; 4] {
+    let extent = half_extent.clamp(6.0, 120.0);
+    let light_dir = key_dir
+        .try_normalize()
+        .unwrap_or_else(|| Vec3::new(-0.38, 0.82, 0.42).normalize());
+    let up = if light_dir.dot(Vec3::Y).abs() > 0.98 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    let dist = (extent * 1.85).max(40.0);
+    // Texel-snap the orthographic center in light space so shadows never shimmer as the focus moves.
+    let base_view = glam::camera::rh::view::look_at_mat4(light_dir * dist, Vec3::ZERO, up);
+    let focus_ls = base_view.transform_point3(focus_pos);
+    let texel_world = (extent * 2.0) / (DIR_SHADOW_SIZE as f32);
+    let snapped_ls = Vec3::new(
+        (focus_ls.x / texel_world).floor() * texel_world,
+        (focus_ls.y / texel_world).floor() * texel_world,
+        focus_ls.z,
+    );
+    let snapped_focus = base_view.inverse().transform_point3(snapped_ls);
+    let eye = snapped_focus + light_dir * dist;
+    let view = glam::camera::rh::view::look_at_mat4(eye, snapped_focus, up);
+    let proj = orthographic_rh_zo(-extent, extent, -extent, extent, 0.5, dist * 2.5);
+    (proj * view).to_cols_array_2d()
 }
 
 fn prepare_shadow_lights(
@@ -179,7 +224,7 @@ fn prepare_shadow_lights(
     let active_point_shadows = point_cand_count.min(MAX_SHADOW_POINT_LIGHTS);
     let active_spot_shadows = spot_cand_count.min(MAX_SHADOW_SPOT_LIGHTS);
     let mut shadow_spheres =
-        [(Vec3::ZERO, 0.0_f32); MAX_SHADOW_POINT_LIGHTS + MAX_SHADOW_SPOT_LIGHTS];
+        [(Vec3::ZERO, 0.0_f32); MAX_SHADOW_POINT_LIGHTS + MAX_SHADOW_SPOT_LIGHTS + 1];
     let mut shadow_sphere_count = 0usize;
 
     if active_point_shadows > 0 {
@@ -230,9 +275,13 @@ fn prepare_shadow_lights(
         };
         let fov = (l.outer_cos.clamp(-0.99, 0.9999).acos() * 2.0 + 0.05).clamp(0.15, 2.95);
         let far = (l.radius() * 4.5).clamp(6.0, 48.0);
+        let near = l
+            .shadow_near_override()
+            .unwrap_or(SHADOW_NEAR)
+            .clamp(0.05, far * 0.25);
         shadow_spheres[shadow_sphere_count] = (lp, far * far);
         shadow_sphere_count += 1;
-        let proj = glam::camera::rh::proj::directx::perspective(fov, 1.0, SHADOW_NEAR, far);
+        let proj = glam::camera::rh::proj::directx::perspective(fov, 1.0, near, far);
         let view = glam::camera::rh::view::look_at_mat4(lp, lp + dir, up);
         let vp = (proj * view).to_cols_array_2d();
         spot_shadow_vp[slot] = vp;
@@ -373,13 +422,15 @@ impl Renderer {
             ..Default::default()
         });
 
+        // Enforce point-sampled (nearest-neighbor) filtering for all world, prop, character, and
+        // weapon albedo/emissive textures so low-res PSX texels stay razor-sharp and chunky.
         let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("repeat_sampler"),
+            label: Some("nearest_repeat_sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
             address_mode_w: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
 
@@ -414,6 +465,9 @@ impl Renderer {
             &StatusFxConfig::default(),
             atlas.params.mode,
             atlas.params.flags,
+            0.0,
+            is_srgb_format(config.format),
+            atlas.params.mode == 2,
         );
         let post_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("post_uniforms"),
@@ -1021,10 +1075,13 @@ impl Renderer {
         let mut frame_params = FrameParams::new(orbit_stub, cam.target, Vec2::new(cam.target.x, cam.target.z), 0.0);
         frame_params.environment.clear_color = cam.clear_color;
         frame_params.environment.los_enabled = false;
-        frame_params.environment.ambient_ground = Vec3::new(0.06, 0.075, 0.095);
-        frame_params.environment.ambient_sky = Vec3::new(0.18, 0.21, 0.25);
-        frame_params.environment.key_color = Vec3::new(0.24, 0.27, 0.32);
-        frame_params.environment.rim_color = Vec3::new(0.22, 0.34, 0.40);
+        frame_params.environment.dir_shadows_enabled = false;
+        frame_params.environment.fog_density = 0.0;
+        frame_params.environment.ambient_strength = 1.0;
+        frame_params.environment.ambient_ground = Vec3::new(0.08, 0.095, 0.11);
+        frame_params.environment.ambient_sky = Vec3::new(0.22, 0.25, 0.29);
+        frame_params.environment.key_color = Vec3::new(0.30, 0.33, 0.38);
+        frame_params.environment.rim_color = Vec3::new(0.22, 0.30, 0.34);
         frame_params.cutaway.enabled = false;
 
         let scene_uniforms = SceneUniforms::from_frame(
@@ -1032,6 +1089,8 @@ impl Renderer {
             &SceneFrameData {
                 view_proj,
                 spot_shadow_vp: prepared.spot_shadow_vp,
+                dir_shadow_vp: Mat4::IDENTITY.to_cols_array_2d(),
+                dir_shadow_enabled: false,
                 eye: cam.eye,
                 fog_enabled: 0.0,
                 los_enabled: 0.0,
@@ -1265,8 +1324,15 @@ impl Renderer {
             bytemuck::bytes_of(&ascii_params),
         );
 
-        let post_uniforms =
-            PostUniforms::from_frame(&cam.post_fx, &StatusFxConfig::default(), mode, flags);
+        let post_uniforms = PostUniforms::from_frame(
+            &cam.post_fx,
+            &StatusFxConfig::default(),
+            mode,
+            flags,
+            0.0,
+            is_srgb_format(self.config.format),
+            !apply_ascii,
+        );
         self.queue.write_buffer(
             &preview.post_uniform_buffer,
             0,
@@ -1285,6 +1351,7 @@ impl Renderer {
                 &ShadowPassInputs {
                     shadow: &self.shadow,
                     pipelines: &self.pipelines,
+                    dir_shadow_active: false,
                     active_point_shadows: prepared.active_point_shadows,
                     active_spot_shadows: prepared.active_spot_shadows,
                     static_draws,
@@ -1323,6 +1390,7 @@ impl Renderer {
             &preview.targets,
             &self.pipelines,
             &preview.output_view,
+            apply_ascii,
         );
 
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -1476,15 +1544,42 @@ impl Renderer {
         )
     }
 
-    /// Cycles between Hybrid ASCII, Heavy ASCII, Raw 3D, and G-Buffer Debug modes.
-    pub fn cycle_mode(&mut self) -> &'static str {
-        self.atlas.params.mode = (self.atlas.params.mode + 1) % 4;
+    /// Returns the active render mode index (`0` Hybrid ASCII, `1` Heavy ASCII, `2` Raw 3D, `3` G-Buffer Debug).
+    pub fn render_mode(&self) -> u32 {
+        self.atlas.params.mode
+    }
+
+    /// Explicitly selects a render mode (`0..=3`) and returns its human-readable label.
+    pub fn set_render_mode(&mut self, mode: u32) -> &'static str {
+        self.atlas.params.mode = mode % 4;
         match self.atlas.params.mode {
             0 => "Hybrid G-Buffer ASCII + Bloom",
             1 => "Heavy ASCII + Bloom",
-            2 => "Raw 3D + Bloom",
+            2 => "Atmospheric 3D + HDR Post",
             _ => "G-Buffer Debug (R=Edge, G=FogMask, B=NormalEdge)",
         }
+    }
+
+    /// Returns `true` when the `ascii.wgsl` visor/debug filter pass is active (`mode != 2`).
+    pub fn is_ascii_enabled(&self) -> bool {
+        self.atlas.params.mode != 2
+    }
+
+    /// Enables (`Hybrid ASCII`, mode `0`) or bypasses (`Atmospheric 3D`, mode `2`) `ascii.wgsl`.
+    pub fn set_ascii_enabled(&mut self, enabled: bool) {
+        self.atlas.params.mode = if enabled { 0 } else { 2 };
+    }
+
+    /// Toggles the `ascii.wgsl` pass on/off as a visor/camera effect and returns the new enabled state.
+    pub fn toggle_ascii(&mut self) -> bool {
+        let next = !self.is_ascii_enabled();
+        self.set_ascii_enabled(next);
+        next
+    }
+
+    /// Cycles between Hybrid ASCII, Heavy ASCII, Atmospheric 3D (ASCII bypassed), and G-Buffer Debug modes.
+    pub fn cycle_mode(&mut self) -> &'static str {
+        self.set_render_mode(self.atlas.params.mode + 1)
     }
 
     /// Toggles world-space volumetric fog shading and returns the new enabled state.
@@ -1563,8 +1658,23 @@ impl Renderer {
         let active_point_shadows = prepared.active_point_shadows;
         let active_spot_shadows = prepared.active_spot_shadows;
         let spot_shadow_vp = prepared.spot_shadow_vp;
-        let shadow_spheres = prepared.shadow_spheres;
-        let shadow_sphere_count = prepared.shadow_sphere_count;
+        let mut shadow_spheres = prepared.shadow_spheres;
+        let mut shadow_sphere_count = prepared.shadow_sphere_count;
+
+        let dir_shadow_active = frame_params.environment.dir_shadows_enabled
+            && frame_params.environment.key_color.length_squared() > 1e-6;
+        let dir_shadow_vp = if dir_shadow_active {
+            let extent = frame_params.environment.dir_shadow_extent.max(6.0);
+            let vp = compute_dir_shadow_vp(frame_params.environment.key_dir, focus_pos, extent);
+            self.queue
+                .write_buffer(&self.shadow.dir_buffer, 0, bytemuck::bytes_of(&vp));
+            let cover_r = extent * 1.65;
+            shadow_spheres[shadow_sphere_count] = (focus_pos, cover_r * cover_r);
+            shadow_sphere_count += 1;
+            vp
+        } else {
+            Mat4::IDENTITY.to_cols_array_2d()
+        };
 
         if light_count > 0 {
             self.queue.write_buffer(
@@ -1590,6 +1700,8 @@ impl Renderer {
             &SceneFrameData {
                 view_proj,
                 spot_shadow_vp,
+                dir_shadow_vp,
+                dir_shadow_enabled: dir_shadow_active,
                 eye,
                 fog_enabled: fog_f,
                 los_enabled: los_f,
@@ -2041,43 +2153,49 @@ impl Renderer {
             beam_count: self.vfx_beams_scratch.len() as u32,
         };
 
-        self.ascii_last_zoom = zoom;
-        if self.ascii_auto_scale {
-            let scale = FontAtlas::compute_auto_scale_for_zoom(
-                self.config.width,
-                self.config.height,
-                self.window.scale_factor(),
-                zoom,
-            );
-            if self.apply_auto_ascii_scale_hysteresis(scale) {
-                self.targets.select_or_build_ascii_bg(
-                    &self.device,
-                    &self.layouts,
-                    self.ascii_cell_size(),
-                    &self.atlas.view,
-                    &self.ascii_params_buffer,
+        let run_ascii = self.atlas.params.mode != 2;
+        if run_ascii {
+            self.ascii_last_zoom = zoom;
+            if self.ascii_auto_scale {
+                let scale = FontAtlas::compute_auto_scale_for_zoom(
+                    self.config.width,
+                    self.config.height,
+                    self.window.scale_factor(),
+                    zoom,
                 );
+                if self.apply_auto_ascii_scale_hysteresis(scale) {
+                    self.targets.select_or_build_ascii_bg(
+                        &self.device,
+                        &self.layouts,
+                        self.ascii_cell_size(),
+                        &self.atlas.view,
+                        &self.ascii_params_buffer,
+                    );
+                }
             }
-        }
 
-        self.atlas.params.time = frame_params.elapsed;
-        self.atlas.params.near = frame_params.camera.near;
-        self.atlas.params.far = frame_params.camera.far;
-        self.atlas.params.glyph_jitter = frame_params.status_fx.glyph_jitter;
-        self.atlas.params.contrast_spike = frame_params.status_fx.contrast_spike;
-        self.atlas.params.cell_bg_fill = frame_params.post_fx.cell_bg_fill.max(0.0);
-        self.atlas.params.glyph_contrast = frame_params.post_fx.glyph_contrast.max(0.0);
-        self.queue.write_buffer(
-            &self.ascii_params_buffer,
-            0,
-            bytemuck::bytes_of(&self.atlas.params),
-        );
+            self.atlas.params.time = frame_params.elapsed;
+            self.atlas.params.near = frame_params.camera.near;
+            self.atlas.params.far = frame_params.camera.far;
+            self.atlas.params.glyph_jitter = frame_params.status_fx.glyph_jitter;
+            self.atlas.params.contrast_spike = frame_params.status_fx.contrast_spike;
+            self.atlas.params.cell_bg_fill = frame_params.post_fx.cell_bg_fill.max(0.0);
+            self.atlas.params.glyph_contrast = frame_params.post_fx.glyph_contrast.max(0.0);
+            self.queue.write_buffer(
+                &self.ascii_params_buffer,
+                0,
+                bytemuck::bytes_of(&self.atlas.params),
+            );
+        }
 
         let post_uniforms = PostUniforms::from_frame(
             &frame_params.post_fx,
             &frame_params.status_fx,
             self.atlas.params.mode,
             self.atlas.params.flags,
+            frame_params.elapsed,
+            is_srgb_format(self.config.format),
+            !run_ascii,
         );
         self.queue.write_buffer(
             &self.post_uniform_buffer,
@@ -2108,28 +2226,30 @@ impl Renderer {
                 label: Some("frame_encoder"),
             });
 
-        // Pass 0: Multi-light shadows (up to 4 point cubemaps + up to 2 spotlight 2D perspective maps)
-        let shadow_draw_calls = if active_point_shadows > 0 || active_spot_shadows > 0 {
-            run_shadow_pass(
-                &mut encoder,
-                &ShadowPassInputs {
-                    shadow: &self.shadow,
-                    pipelines: &self.pipelines,
-                    active_point_shadows,
-                    active_spot_shadows,
-                    static_draws,
-                    static_shadow_indices: &self.static_shadow_indices_scratch,
-                    prop_draws,
-                    prop_instance_buffer: &self.prop_instance_buffer,
-                    prop_shadow_batches: &self.prop_shadow_batches_scratch,
-                    skinned_batches,
-                    skinned_instance_bg: &self.skinned_instance_bg,
-                    skinned_shadow_groups: &self.skinned_shadow_groups_scratch,
-                },
-            )
-        } else {
-            0
-        };
+        // Pass 0: Real-time shadows (2048x2048 directional key + up to 4 point cubemaps + up to 2 spotlights)
+        let shadow_draw_calls =
+            if dir_shadow_active || active_point_shadows > 0 || active_spot_shadows > 0 {
+                run_shadow_pass(
+                    &mut encoder,
+                    &ShadowPassInputs {
+                        shadow: &self.shadow,
+                        pipelines: &self.pipelines,
+                        dir_shadow_active,
+                        active_point_shadows,
+                        active_spot_shadows,
+                        static_draws,
+                        static_shadow_indices: &self.static_shadow_indices_scratch,
+                        prop_draws,
+                        prop_instance_buffer: &self.prop_instance_buffer,
+                        prop_shadow_batches: &self.prop_shadow_batches_scratch,
+                        skinned_batches,
+                        skinned_instance_bg: &self.skinned_instance_bg,
+                        skinned_shadow_groups: &self.skinned_shadow_groups_scratch,
+                    },
+                )
+            } else {
+                0
+            };
 
         // Pass 1: 3D Static Meshes + Props + Skinned Models -> HDR Color + Normal/Fog G-Buffer + Depth
         let scene_draw_calls = run_scene_pass(
@@ -2151,7 +2271,7 @@ impl Renderer {
             },
         );
 
-        // Pass 1b: Pre-ASCII HDR VFX & decals -> HDR Color only (preserves G-Buffer normal/fog) against Scene Depth
+        // Pass 1b: Pre-post HDR VFX & decals -> HDR Color only (preserves G-Buffer normal/fog) against Scene Depth
         let vfx_draw_calls = run_vfx_pass(
             &mut encoder,
             &VfxPassInputs {
@@ -2164,9 +2284,14 @@ impl Renderer {
             },
         );
 
-        // Passes 2-4: ASCII -> Bloom -> Composite + ACES tonemap
-        let post_draw_calls =
-            run_post_passes(&mut encoder, &self.targets, &self.pipelines, &frame_view);
+        // Passes 2-4: (Optional ASCII visor) -> HDR Bloom -> Composite + ACES + Grit -> swapchain
+        let post_draw_calls = run_post_passes(
+            &mut encoder,
+            &self.targets,
+            &self.pipelines,
+            &frame_view,
+            run_ascii,
+        );
 
         // Pass 5: Crisp native-resolution 2D UI & text overlay directly onto swapchain
         self.ui_renderer.prepare(
@@ -2198,7 +2323,9 @@ impl Renderer {
             shadow_draw_calls,
             ui_draw_calls,
             active_lights: light_count as u32,
-            active_shadow_lights: (active_point_shadows + active_spot_shadows) as u32,
+            active_shadow_lights: (active_point_shadows
+                + active_spot_shadows
+                + usize::from(dir_shadow_active)) as u32,
         };
 
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -2310,6 +2437,9 @@ mod tests {
             &StatusFxConfig::default(),
             atlas.params.mode,
             atlas.params.flags,
+            0.0,
+            is_srgb_format(surface_format),
+            atlas.params.mode == 2,
         );
         let post_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("test_post_uniforms"),
@@ -2492,6 +2622,26 @@ mod tests {
             label: Some("test_vfx_frame_encoder"),
         });
 
+        let shadow_draws = run_shadow_pass(
+            &mut encoder,
+            &ShadowPassInputs {
+                shadow: &shadow,
+                pipelines: &pipelines,
+                dir_shadow_active: true,
+                active_point_shadows: 0,
+                active_spot_shadows: 1,
+                static_draws: &static_draws,
+                static_shadow_indices: &[0],
+                prop_draws: &[],
+                prop_instance_buffer: &prop_instance_buffer,
+                prop_shadow_batches: &[],
+                skinned_batches: &[],
+                skinned_instance_bg: &skinned_instance_bg,
+                skinned_shadow_groups: &[],
+            },
+        );
+        assert_eq!(shadow_draws, 2);
+
         let scene_draws = run_scene_pass(
             &mut encoder,
             &ScenePassInputs {
@@ -2525,8 +2675,13 @@ mod tests {
         );
         assert_eq!(vfx_draws, 5);
 
-        let post_draws = run_post_passes(&mut encoder, &targets, &pipelines, &output_view);
-        assert_eq!(post_draws, 7);
+        // Validate both the bypassed default 3D post path and the optional ASCII visor path.
+        let direct_post_draws =
+            run_post_passes(&mut encoder, &targets, &pipelines, &output_view, false);
+        assert_eq!(direct_post_draws, 8);
+        let ascii_post_draws =
+            run_post_passes(&mut encoder, &targets, &pipelines, &output_view, true);
+        assert_eq!(ascii_post_draws, 9);
 
         queue.submit(std::iter::once(encoder.finish()));
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
@@ -2534,5 +2689,18 @@ mod tests {
         if let Some(err) = pollster::block_on(guard.pop()) {
             panic!("wgpu validation error while encoding VFX frame: {err}");
         }
+    }
+
+    #[test]
+    fn orthographic_rh_zo_maps_depth_to_zero_one() {
+        let proj = orthographic_rh_zo(-10.0, 10.0, -10.0, 10.0, 1.0, 51.0);
+        let near_ndc = proj.project_point3(Vec3::new(0.0, 0.0, -1.0));
+        let far_ndc = proj.project_point3(Vec3::new(0.0, 0.0, -51.0));
+        let corner_ndc = proj.project_point3(Vec3::new(10.0, -10.0, -26.0));
+        assert!(near_ndc.z.abs() < 1e-5, "near_ndc.z={}", near_ndc.z);
+        assert!((far_ndc.z - 1.0).abs() < 1e-5, "far_ndc.z={}", far_ndc.z);
+        assert!((corner_ndc.x - 1.0).abs() < 1e-5);
+        assert!((corner_ndc.y + 1.0).abs() < 1e-5);
+        assert!((corner_ndc.z - 0.5).abs() < 1e-5);
     }
 }

@@ -6,11 +6,22 @@ pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth3
 pub(crate) const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(crate) const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-pub(crate) const POINT_SHADOW_SIZE: u32 = 512;
+pub(crate) fn is_srgb_format(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb
+    )
+}
+
+/// Resolution (width and height in texels) of each omnidirectional point-light cubemap face.
+pub const POINT_SHADOW_SIZE: u32 = 512;
 pub(crate) const MAX_SHADOW_POINT_LIGHTS: usize = 4;
 pub(crate) const POINT_SHADOW_FACES: usize = MAX_SHADOW_POINT_LIGHTS * 6;
-pub(crate) const SPOT_SHADOW_SIZE: u32 = 1024;
+/// Resolution (width and height in texels) of each dynamic spotlight 2D shadow map.
+pub const SPOT_SHADOW_SIZE: u32 = 1024;
 pub(crate) const MAX_SHADOW_SPOT_LIGHTS: usize = 2;
+/// Resolution (width and height in texels) of the primary directional key-light shadow map.
+pub const DIR_SHADOW_SIZE: u32 = 2048;
 pub(crate) const SHADOW_NEAR: f32 = 0.12;
 pub(crate) const SHADOW_FAR: f32 = 24.0;
 
@@ -107,6 +118,16 @@ impl Layouts {
                 },
                 storage_ro(6),
                 storage_ro(7),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Depth,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -223,6 +244,9 @@ pub(crate) struct ShadowResources {
     pub spot_layer_views: [wgpu::TextureView; MAX_SHADOW_SPOT_LIGHTS],
     pub spot_buffers: [wgpu::Buffer; MAX_SHADOW_SPOT_LIGHTS],
     pub spot_bgs: [wgpu::BindGroup; MAX_SHADOW_SPOT_LIGHTS],
+    pub dir_view: wgpu::TextureView,
+    pub dir_buffer: wgpu::Buffer,
+    pub dir_bg: wgpu::BindGroup,
     pub sampler: wgpu::Sampler,
 }
 
@@ -335,6 +359,43 @@ impl ShadowResources {
             })
         });
 
+        let dir_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow_dir_map"),
+            size: wgpu::Extent3d {
+                width: DIR_SHADOW_SIZE,
+                height: DIR_SHADOW_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+
+        let dir_view = dir_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("shadow_dir_view"),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            ..Default::default()
+        });
+
+        let dir_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shadow_dir_vp"),
+            contents: bytemuck::bytes_of(&identity),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let dir_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow_dir_bg"),
+            layout: shadow_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: dir_buffer.as_entire_binding(),
+            }],
+        });
+
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -355,6 +416,9 @@ impl ShadowResources {
             spot_layer_views,
             spot_buffers,
             spot_bgs,
+            dir_view,
+            dir_buffer,
+            dir_bg,
             sampler,
         }
     }
@@ -378,10 +442,12 @@ pub(crate) struct FrameTargets {
     pub bloom_b_view: wgpu::TextureView,
     ascii_bg_cache: Vec<((u32, u32), wgpu::BindGroup)>,
     active_ascii_bg: usize,
-    pub extract_bg: wgpu::BindGroup,
+    pub extract_scene_bg: wgpu::BindGroup,
+    pub extract_ascii_bg: wgpu::BindGroup,
     pub blur_h_bg: wgpu::BindGroup,
     pub blur_v_bg: wgpu::BindGroup,
-    pub composite_bg: wgpu::BindGroup,
+    pub composite_scene_bg: wgpu::BindGroup,
+    pub composite_ascii_bg: wgpu::BindGroup,
 }
 
 fn create_tex_view(
@@ -460,8 +526,9 @@ impl FrameTargets {
             create_tex_view(device, "scene_normal", width, height, NORMAL_FORMAT);
         let ascii_view = create_tex_view(device, "ascii_hdr", width, height, HDR_FORMAT);
 
-        let bw = (width / 4).max(1);
-        let bh = (height / 4).max(1);
+        // Half-resolution HDR bloom targets for crisp anti-firefly downsample + soft wide halos.
+        let bw = (width / 2).max(1);
+        let bh = (height / 2).max(1);
         let bloom_a_view = create_tex_view(device, "bloom_a", bw, bh, HDR_FORMAT);
         let bloom_b_view = create_tex_view(device, "bloom_b", bw, bh, HDR_FORMAT);
 
@@ -518,32 +585,38 @@ impl FrameTargets {
             })
         };
 
-        let extract_bg = make_single("extract_bg", &ascii_view);
+        let extract_scene_bg = make_single("extract_scene_bg", &scene_color_view);
+        let extract_ascii_bg = make_single("extract_ascii_bg", &ascii_view);
         let blur_h_bg = make_single("blur_h_bg", &bloom_a_view);
         let blur_v_bg = make_single("blur_v_bg", &bloom_b_view);
 
-        let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("composite_bg"),
-            layout: &layouts.composite_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&ascii_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(buffers.linear_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: buffers.post_uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&bloom_a_view),
-                },
-            ],
-        });
+        let make_composite = |label: &str, view: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &layouts.composite_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(buffers.linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: buffers.post_uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&bloom_a_view),
+                    },
+                ],
+            })
+        };
+
+        let composite_scene_bg = make_composite("composite_scene_bg", &scene_color_view);
+        let composite_ascii_bg = make_composite("composite_ascii_bg", &ascii_view);
 
         Self {
             depth_view,
@@ -554,10 +627,12 @@ impl FrameTargets {
             bloom_b_view,
             ascii_bg_cache,
             active_ascii_bg,
-            extract_bg,
+            extract_scene_bg,
+            extract_ascii_bg,
             blur_h_bg,
             blur_v_bg,
-            composite_bg,
+            composite_scene_bg,
+            composite_ascii_bg,
         }
     }
 
@@ -714,6 +789,10 @@ pub(crate) fn create_scene_bind_group(
             wgpu::BindGroupEntry {
                 binding: 7,
                 resource: los_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(&shadow.dir_view),
             },
         ],
     })
