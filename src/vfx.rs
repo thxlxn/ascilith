@@ -6,17 +6,31 @@ pub const DEFAULT_MIN_BEAM_PX: f32 = 1.5;
 /// Default minimum screen-space size in pixels for billboarded [`VfxQuad`] particles.
 pub const DEFAULT_MIN_QUAD_PX: f32 = 1.25;
 
+/// Procedural fragment shape for [`VfxQuad`] billboards and world-aligned planes.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum VfxQuadShape {
+    /// Soft radial disc (default for smoke, soft glows, and surface decals).
+    #[default]
+    SoftDisc = 0,
+    /// Jagged asymmetric multi-ray star/cross burst with an incandescent hot core.
+    StarBurst = 1,
+}
+
 /// Camera-aligned HDR ribbon quad for gun tracers, laser sights, and electrical arcs.
 #[derive(Copy, Clone, Debug)]
 pub struct VfxBeam {
-    /// World-space starting endpoint.
+    /// World-space starting endpoint (tail when `tail_fade > 0.0`).
     pub start: Vec3,
-    /// World-space ending endpoint.
+    /// World-space ending endpoint (leading head when `tail_fade > 0.0`).
     pub end: Vec3,
     /// World-space ribbon width.
     pub width: f32,
     /// Linear HDR RGBA color and alpha.
     pub color: Vec4,
+    /// Optional `[0.0, 1.0]` taper from `start` (tail) to `end` (hot leading head)
+    /// for moving tracers, spark streaks, and directional flame plumes.
+    pub tail_fade: f32,
 }
 
 impl VfxBeam {
@@ -27,7 +41,14 @@ impl VfxBeam {
             end,
             width,
             color,
+            tail_fade: 0.0,
         }
+    }
+
+    /// Configures directional tail-to-head taper (`0.0` = uniform beam, `1.0` = faded tail, hot leading head).
+    pub fn with_tail_fade(mut self, tail_fade: f32) -> Self {
+        self.tail_fade = tail_fade.clamp(0.0, 1.0);
+        self
     }
 
     /// Computes a conservative world-space AABB for frustum culling.
@@ -56,6 +77,8 @@ pub struct VfxQuad {
     pub billboard: bool,
     /// `true` for additive blending, `false` for standard alpha blending.
     pub additive: bool,
+    /// Procedural fragment mask shape (`SoftDisc` by default, or `StarBurst`).
+    pub shape: VfxQuadShape,
 }
 
 impl VfxQuad {
@@ -75,6 +98,7 @@ impl VfxQuad {
             color,
             billboard: true,
             additive,
+            shape: VfxQuadShape::SoftDisc,
         }
     }
 
@@ -95,7 +119,14 @@ impl VfxQuad {
             color,
             billboard: false,
             additive,
+            shape: VfxQuadShape::SoftDisc,
         }
+    }
+
+    /// Sets the procedural fragment mask shape for this quad.
+    pub fn with_shape(mut self, shape: VfxQuadShape) -> Self {
+        self.shape = shape;
+        self
     }
 
     /// Computes a conservative world-space AABB for frustum culling.
@@ -184,6 +215,20 @@ impl VfxDrawList {
             .push(VfxQuad::billboard(position, size, rotation, color, additive));
     }
 
+    /// Convenience helper to queue an additive camera-facing star-burst billboard (e.g. flash/spark core).
+    pub fn push_star_burst(
+        &mut self,
+        position: Vec3,
+        size: Vec2,
+        rotation: f32,
+        color: Vec4,
+    ) {
+        self.quads.push(
+            VfxQuad::billboard(position, size, rotation, color, true)
+                .with_shape(VfxQuadShape::StarBurst),
+        );
+    }
+
     /// Convenience helper to queue an alpha-blended world-aligned surface decal.
     pub fn push_decal(
         &mut self,
@@ -255,7 +300,7 @@ impl VfxUniforms {
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub(crate) struct VfxBeamGpu {
     pub start_width: [f32; 4], // xyz = start, w = width
-    pub end_pad: [f32; 4],     // xyz = end, w = 0.0
+    pub end_pad: [f32; 4],     // xyz = end, w = tail_fade (0..1)
     pub color: [f32; 4],       // rgba
 }
 
@@ -273,7 +318,7 @@ impl VfxBeamGpu {
     pub fn from_beam(b: &VfxBeam) -> Self {
         Self {
             start_width: [b.start.x, b.start.y, b.start.z, b.width.max(0.0)],
-            end_pad: [b.end.x, b.end.y, b.end.z, 0.0],
+            end_pad: [b.end.x, b.end.y, b.end.z, b.tail_fade.clamp(0.0, 1.0)],
             color: b.color.to_array(),
         }
     }
@@ -284,7 +329,7 @@ impl VfxBeamGpu {
 pub(crate) struct VfxQuadGpu {
     pub pos_rot: [f32; 4],     // xyz = position, w = rotation (rad)
     pub normal_mode: [f32; 4], // xyz = normal, w = 1.0 if billboard else 0.0
-    pub size_flags: [f32; 4],  // xy = size, z = 1.0 if additive else 0.0, w = 0.0
+    pub size_flags: [f32; 4],  // xy = size, z = 1.0 if additive else 0.0, w = shape (0=disc, 1=star)
     pub color: [f32; 4],       // rgba
 }
 
@@ -313,7 +358,7 @@ impl VfxQuadGpu {
                 q.size.x.max(0.0),
                 q.size.y.max(0.0),
                 if q.additive { 1.0 } else { 0.0 },
-                0.0,
+                q.shape as u8 as f32,
             ],
             color: q.color.to_array(),
         }
@@ -365,5 +410,24 @@ mod tests {
         assert!(list.is_empty());
         assert_eq!(list.beams.capacity(), beam_cap);
         assert_eq!(list.quads.capacity(), quad_cap);
+    }
+
+    #[test]
+    fn vfx_tail_fade_and_star_burst_pack_into_gpu_structs() {
+        let beam = VfxBeam::new(Vec3::ZERO, Vec3::Z * 4.0, 0.03, Vec4::ONE).with_tail_fade(1.5);
+        let beam_gpu = VfxBeamGpu::from_beam(&beam);
+        assert!((beam_gpu.end_pad[3] - 1.0).abs() < 1e-6);
+
+        let quad = VfxQuad::billboard(Vec3::Y, Vec2::splat(0.5), 0.7, Vec4::ONE, true)
+            .with_shape(VfxQuadShape::StarBurst);
+        let quad_gpu = VfxQuadGpu::from_quad(&quad);
+        assert!((quad_gpu.size_flags[3] - 1.0).abs() < 1e-6);
+
+        let mut list = VfxDrawList::new();
+        list.push_star_burst(Vec3::ZERO, Vec2::splat(0.4), 1.2, Vec4::ONE);
+        assert_eq!(list.quads.len(), 1);
+        assert_eq!(list.quads[0].shape, VfxQuadShape::StarBurst);
+        assert!(list.quads[0].additive);
+        assert!(list.quads[0].billboard);
     }
 }

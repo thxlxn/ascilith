@@ -146,6 +146,7 @@ impl SkinnedInstanceGpu {
 struct NodeData {
     name: String,
     base_trs: JointTrs,
+    parent: Option<usize>,
     children: Vec<usize>,
 }
 
@@ -779,12 +780,61 @@ impl<'a> ProceduralPoseContext<'a> {
         self.pose_trs.get(entry.node).copied()
     }
 
-    /// Applies a local rotation offset `delta_rotation` to palette joint `joint_idx`.
+    /// Computes the current model-space rotation of `joint_idx`'s parent node
+    /// (`Quat::IDENTITY` for root joints), reflecting all Layer 0..3 blends and any
+    /// prior Layer 4 edits already applied to ancestor joints.
+    pub fn joint_parent_model_rotation(&self, joint_idx: usize) -> Option<Quat> {
+        let entry = self.skeleton.palette.get(joint_idx)?;
+        if entry.node >= self.skeleton.nodes.len() || entry.node >= self.pose_trs.len() {
+            return None;
+        }
+        let mut parent_rot = Quat::IDENTITY;
+        let mut cur = self.skeleton.nodes[entry.node].parent;
+        let mut guard = self.skeleton.nodes.len();
+        while let Some(p) = cur {
+            if guard == 0 || p >= self.skeleton.nodes.len() || p >= self.pose_trs.len() {
+                break;
+            }
+            guard -= 1;
+            parent_rot = self.pose_trs[p].rotation * parent_rot;
+            cur = self.skeleton.nodes[p].parent;
+        }
+        Some(parent_rot.normalize())
+    }
+
+    /// Computes the current model-space rotation of palette joint `joint_idx`,
+    /// reflecting all Layer 0..3 blends and any prior Layer 4 edits.
+    pub fn joint_model_rotation(&self, joint_idx: usize) -> Option<Quat> {
+        let parent_rot = self.joint_parent_model_rotation(joint_idx)?;
+        let local_rot = self.joint_trs(joint_idx)?.rotation;
+        Some((parent_rot * local_rot).normalize())
+    }
+
+    /// Applies a local rotation offset `delta_rotation` to palette joint `joint_idx`
+    /// (`local_rot = local_rot * delta_rotation`).
     pub fn apply_local_rotation(&mut self, joint_idx: usize, delta_rotation: Quat) {
         if let Some(entry) = self.skeleton.palette.get(joint_idx)
             && let Some(trs) = self.pose_trs.get_mut(entry.node)
         {
             trs.rotation = (trs.rotation * delta_rotation).normalize();
+        }
+    }
+
+    /// Applies a rotation offset `model_delta` expressed in **model space** (character-root
+    /// space) outside `joint_idx`'s current orientation (`G_new = model_delta * G_old`).
+    ///
+    /// Useful for vertical aim pitch or look-at rotations along character-facing axes so
+    /// twisted parent animations (such as yaw-rotated spine poses) do not induce sideways roll.
+    pub fn apply_model_rotation(&mut self, joint_idx: usize, model_delta: Quat) {
+        let Some(parent_rot) = self.joint_parent_model_rotation(joint_idx) else {
+            return;
+        };
+        if let Some(entry) = self.skeleton.palette.get(joint_idx)
+            && let Some(trs) = self.pose_trs.get_mut(entry.node)
+        {
+            let parent_local_delta =
+                (parent_rot.conjugate() * model_delta * parent_rot).normalize();
+            trs.rotation = (parent_local_delta * trs.rotation).normalize();
         }
     }
 
@@ -1970,8 +2020,17 @@ fn parse_gltf(
                 rotation: safe_quat(r),
                 scale: Vec3::from_array(s),
             },
+            parent: None,
             children: node.children().map(|c| c.index()).collect(),
         });
+    }
+    for parent_idx in 0..nodes.len() {
+        let child_indices = nodes[parent_idx].children.clone();
+        for child_idx in child_indices {
+            if let Some(child) = nodes.get_mut(child_idx) {
+                child.parent = Some(parent_idx);
+            }
+        }
     }
 
     let roots: Vec<usize> = doc
@@ -2658,15 +2717,24 @@ mod tests {
             vec![],
             vec![],
         ];
-        let nodes: Vec<NodeData> = names
+        let mut nodes: Vec<NodeData> = names
             .iter()
             .zip(children)
             .map(|(n, ch)| NodeData {
                 name: (*n).to_string(),
                 base_trs: JointTrs::IDENTITY,
+                parent: None,
                 children: ch,
             })
             .collect();
+        for parent_idx in 0..nodes.len() {
+            let ch = nodes[parent_idx].children.clone();
+            for child_idx in ch {
+                if let Some(child) = nodes.get_mut(child_idx) {
+                    child.parent = Some(parent_idx);
+                }
+            }
+        }
         // Palette joints: 0=Hips(4), 1=Spine(3), 2=Spine1(2), 3=Spine2(1), 4=Neck(5), 5=Head(6), 6=RightArm(7), 7=LeftUpLeg(8), 8=RightUpLeg(9)
         let palette_nodes = [4usize, 3, 2, 1, 5, 6, 7, 8, 9];
         let palette = palette_nodes
@@ -2989,5 +3057,101 @@ mod tests {
         assert!(!stack.is_upper_action_active());
         assert!(!stack.upper_action_is_reverse());
         assert_eq!(stack.upper_action_progress_in_skeleton(&skel), None);
+    }
+
+    #[test]
+    fn procedural_apply_model_rotation_pitches_purely_vertically_outside_spine_yaw_twist() {
+        // Reproduce Mixamo's Armature (+90° X) -> Hips (-90° X) -> yaw-twisted spine (~43° Y)
+        // and verify that model-space X pitch tilts RightArm purely in the model YZ plane
+        // with zero sideways roll and zero X-drift on forward/up axes.
+        let mut skel = build_mixamo_test_skeleton("mixamorig:", Vec::new());
+        skel.nodes[0].base_trs.rotation = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        skel.nodes[4].base_trs.rotation = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        // Simulate Mixamo Rifle Aiming Idle twisting Spine/Spine1/Spine2 in yaw (+43° total)
+        // while RightArm counter-rotates (-43°) to point straight along model +Z when yaw is compensated.
+        let yaw_twist_rad = 43.0_f32.to_radians();
+        skel.nodes[3].base_trs.rotation = Quat::from_rotation_y(yaw_twist_rad * 0.30);
+        skel.nodes[2].base_trs.rotation = Quat::from_rotation_y(yaw_twist_rad * 0.35);
+        skel.nodes[1].base_trs.rotation = Quat::from_rotation_y(yaw_twist_rad * 0.35);
+        // RightArm has a residual counter-rotation so after -43° local yaw compensation on spine,
+        // wait: if Spine has +43° and Layer 4 applies -43° local yaw, RightArm is aligned with +Z.
+        let stack = PoseStack::new_for_skeleton(&skel);
+        let mut pose = SkinnedPose::new();
+
+        for aim_pitch_deg in [60.0_f32, -55.0_f32] {
+            let aim_pitch_rad = aim_pitch_deg.to_radians();
+            stack.evaluate_skeleton_with_procedural(&skel, &mut pose, |ctx| {
+                let chain = [
+                    (ctx.find_joint("Spine").unwrap(), 0.30_f32),
+                    (ctx.find_joint("Spine1").unwrap(), 0.35_f32),
+                    (ctx.find_joint("Spine2").unwrap(), 0.35_f32),
+                ];
+                // Pass 1: apply local yaw compensation (just like aim_spine_yaw_offset_deg)
+                for (j, frac) in chain {
+                    ctx.apply_local_rotation(j, Quat::from_rotation_y(-yaw_twist_rad * frac));
+                }
+                // Pass 2: apply model-space pitch outside the twisted spine
+                // (negative rotation around model +X tilts +Z UP)
+                for (j, frac) in chain {
+                    ctx.apply_model_rotation(j, Quat::from_rotation_x(-aim_pitch_rad * frac));
+                }
+            });
+
+            let right_arm_idx = skel.find_joint("RightArm").unwrap();
+            let arm_mat = pose.joint_model_matrix(right_arm_idx);
+            let fwd = arm_mat.transform_vector3(Vec3::Z).normalize();
+            let up = arm_mat.transform_vector3(Vec3::Y).normalize();
+            let left = arm_mat.transform_vector3(Vec3::X).normalize();
+
+            assert!(
+                fwd.x.abs() < 1e-4,
+                "aim_pitch={aim_pitch_deg}deg induced yaw/horizontal drift: fwd={fwd:?}"
+            );
+            assert!(
+                (fwd.y - aim_pitch_rad.sin()).abs() < 1e-4
+                    && (fwd.z - aim_pitch_rad.cos()).abs() < 1e-4,
+                "aim_pitch={aim_pitch_deg}deg vertical pitch mismatch: fwd={fwd:?}"
+            );
+            assert!(
+                left.y.abs() < 1e-4 && up.x.abs() < 1e-4,
+                "aim_pitch={aim_pitch_deg}deg induced sideways roll: up={up:?} left={left:?}"
+            );
+        }
+
+        // Verify zero-roll Neck/Head model-space look-at (Ry(yaw) * Rx(-pitch))
+        let yaw = 45.0_f32.to_radians();
+        let pitch = 25.0_f32.to_radians();
+        stack.evaluate_skeleton_with_procedural(&skel, &mut pose, |ctx| {
+            let head_chain = [
+                (ctx.find_joint("Neck").unwrap(), 0.40_f32),
+                (ctx.find_joint("Head").unwrap(), 0.60_f32),
+            ];
+            // Reset spine twist on this check via model-space yaw cancel
+            for (j, frac) in [
+                (ctx.find_joint("Spine").unwrap(), 0.30_f32),
+                (ctx.find_joint("Spine1").unwrap(), 0.35_f32),
+                (ctx.find_joint("Spine2").unwrap(), 0.35_f32),
+            ] {
+                ctx.apply_local_rotation(j, Quat::from_rotation_y(-yaw_twist_rad * frac));
+            }
+            for (j, frac) in head_chain {
+                ctx.apply_model_rotation(j, Quat::from_rotation_x(-pitch * frac));
+            }
+            for (j, frac) in head_chain {
+                ctx.apply_model_rotation(j, Quat::from_rotation_y(yaw * frac));
+            }
+        });
+        let head_mat = pose.joint_model_matrix(skel.find_joint("Head").unwrap());
+        let h_left = head_mat.transform_vector3(Vec3::X).normalize();
+        let h_fwd = head_mat.transform_vector3(Vec3::Z).normalize();
+        assert!(
+            h_left.y.abs() < 1e-4,
+            "Head look-at induced roll: left={h_left:?}"
+        );
+        assert!(
+            (h_fwd.y - pitch.sin()).abs() < 1e-4
+                && (h_fwd.x - yaw.sin() * pitch.cos()).abs() < 1e-4,
+            "Head look-at direction mismatch: fwd={h_fwd:?}"
+        );
     }
 }
