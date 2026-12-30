@@ -3,8 +3,7 @@ use std::collections::HashSet;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
-/// Frame-scoped keyboard, printable text, mouse button, cursor, and scroll wheel state.
-#[derive(Default)]
+/// Frame-scoped keyboard, printable text, mouse button, cursor, raw motion, and scroll wheel state.
 pub struct InputState {
     keys_held: HashSet<KeyCode>,
     keys_pressed: HashSet<KeyCode>,
@@ -16,7 +15,31 @@ pub struct InputState {
     text_buffer: String,
     cursor_pos: Option<Vec2>,
     mouse_delta: Vec2,
+    raw_mouse_delta: Vec2,
+    has_raw_mouse_motion: bool,
     scroll_delta: f32,
+    focused: bool,
+}
+
+impl Default for InputState {
+    fn default() -> Self {
+        Self {
+            keys_held: HashSet::new(),
+            keys_pressed: HashSet::new(),
+            keys_repeated: HashSet::new(),
+            keys_released: HashSet::new(),
+            mouse_held: HashSet::new(),
+            mouse_pressed: HashSet::new(),
+            mouse_released: HashSet::new(),
+            text_buffer: String::new(),
+            cursor_pos: None,
+            mouse_delta: Vec2::ZERO,
+            raw_mouse_delta: Vec2::ZERO,
+            has_raw_mouse_motion: false,
+            scroll_delta: 0.0,
+            focused: true,
+        }
+    }
 }
 
 impl InputState {
@@ -68,6 +91,21 @@ impl InputState {
     /// Accumulated cursor movement delta in physical pixels for this frame.
     pub fn mouse_delta(&self) -> Vec2 {
         self.mouse_delta
+    }
+
+    /// Accumulated raw hardware mouse delta (`DeviceEvent::MouseMotion`) for this frame while focused.
+    pub fn raw_mouse_delta(&self) -> Vec2 {
+        self.raw_mouse_delta
+    }
+
+    /// Returns `true` once raw hardware mouse motion events have been received.
+    pub fn has_raw_mouse_motion(&self) -> bool {
+        self.has_raw_mouse_motion
+    }
+
+    /// Returns `true` while the application window holds OS input focus.
+    pub fn is_focused(&self) -> bool {
+        self.focused
     }
 
     /// Accumulated vertical scroll delta (in line units) for this frame.
@@ -142,6 +180,14 @@ impl InputState {
         self.cursor_pos = None;
     }
 
+    pub(crate) fn on_raw_mouse_motion(&mut self, dx: f64, dy: f64) {
+        if !self.focused {
+            return;
+        }
+        self.has_raw_mouse_motion = true;
+        self.raw_mouse_delta += Vec2::new(dx as f32, dy as f32);
+    }
+
     pub(crate) fn on_scroll(&mut self, delta: MouseScrollDelta) {
         let lines = match delta {
             MouseScrollDelta::LineDelta(_, y) => y,
@@ -150,7 +196,14 @@ impl InputState {
         self.scroll_delta += lines;
     }
 
+    pub(crate) fn on_focus_gained(&mut self) {
+        self.focused = true;
+        self.mouse_delta = Vec2::ZERO;
+        self.raw_mouse_delta = Vec2::ZERO;
+    }
+
     pub(crate) fn on_focus_lost(&mut self) {
+        self.focused = false;
         self.keys_held.clear();
         self.keys_pressed.clear();
         self.keys_repeated.clear();
@@ -161,6 +214,7 @@ impl InputState {
         self.text_buffer.clear();
         self.cursor_pos = None;
         self.mouse_delta = Vec2::ZERO;
+        self.raw_mouse_delta = Vec2::ZERO;
         self.scroll_delta = 0.0;
     }
 
@@ -172,6 +226,7 @@ impl InputState {
         self.mouse_released.clear();
         self.text_buffer.clear();
         self.mouse_delta = Vec2::ZERO;
+        self.raw_mouse_delta = Vec2::ZERO;
         self.scroll_delta = 0.0;
     }
 }
@@ -233,5 +288,30 @@ mod tests {
         input.end_frame();
         assert!(!input.mouse_released(MouseButton::Right));
         assert!(!input.key_released(KeyCode::KeyA));
+    }
+
+    #[test]
+    fn raw_mouse_motion_gates_on_focus_and_clears_each_frame() {
+        let mut input = InputState::default();
+        assert!(input.is_focused());
+        assert!(!input.has_raw_mouse_motion());
+
+        input.on_raw_mouse_motion(12.5, -4.0);
+        input.on_raw_mouse_motion(-2.5, 1.5);
+        assert!(input.has_raw_mouse_motion());
+        assert_eq!(input.raw_mouse_delta(), Vec2::new(10.0, -2.5));
+
+        input.end_frame();
+        assert_eq!(input.raw_mouse_delta(), Vec2::ZERO);
+
+        input.on_focus_lost();
+        assert!(!input.is_focused());
+        input.on_raw_mouse_motion(50.0, 20.0);
+        assert_eq!(input.raw_mouse_delta(), Vec2::ZERO);
+
+        input.on_focus_gained();
+        assert!(input.is_focused());
+        input.on_raw_mouse_motion(3.0, -2.0);
+        assert_eq!(input.raw_mouse_delta(), Vec2::new(3.0, -2.0));
     }
 }

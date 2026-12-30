@@ -75,7 +75,7 @@ pub(crate) struct InteriorVolumeGpu {
     pub bmax: [f32; 4], // xyz = max, w = reserved
 }
 
-/// Explicit camera pose overriding [`FrameParams::camera`] for cutscenes or fixed angles.
+/// Explicit camera pose overriding [`FrameParams::camera`] for cutscenes, third-person rigs, or fixed angles.
 #[derive(Copy, Clone, Debug)]
 pub struct CameraOverride {
     /// World-space eye position.
@@ -84,6 +84,26 @@ pub struct CameraOverride {
     pub target: Vec3,
     /// Vertical field of view in degrees.
     pub fov_deg: f32,
+    /// Roll angle around the forward view axis in radians (positive banks clockwise / right).
+    pub roll_rad: f32,
+}
+
+impl CameraOverride {
+    /// Constructs a level (`roll_rad = 0.0`) camera override.
+    pub fn new(eye: Vec3, target: Vec3, fov_deg: f32) -> Self {
+        Self {
+            eye,
+            target,
+            fov_deg,
+            roll_rad: 0.0,
+        }
+    }
+
+    /// Sets the camera roll angle around the forward view axis in radians.
+    pub fn with_roll(mut self, roll_rad: f32) -> Self {
+        self.roll_rad = roll_rad;
+        self
+    }
 }
 
 /// Unified per-map atmospheric fog, ambient lighting, directional shadow, HDR bloom,

@@ -829,11 +829,7 @@ impl GameApp for BannerApp {
             Vec2::new(0.0, 0.4),
             self.sim_time,
         );
-        params.camera_override = Some(CameraOverride {
-            eye: preset.eye,
-            target: preset.target,
-            fov_deg: eff_fov,
-        });
+        params.camera_override = Some(CameraOverride::new(preset.eye, preset.target, eff_fov));
         params.environment = EnvironmentConfig {
             clear_color: Vec3::new(0.0025, 0.0032, 0.0046),
             fog_base_color: Vec3::new(0.0065, 0.0085, 0.0115),

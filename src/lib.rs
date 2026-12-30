@@ -41,7 +41,7 @@ use renderer::Renderer;
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
+use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
 
@@ -61,6 +61,22 @@ impl EngineContext<'_> {
     /// Returns the current swapchain viewport dimensions `(width, height)` in pixels.
     pub fn viewport_size(&self) -> (u32, u32) {
         self.renderer.viewport_size()
+    }
+
+    /// Locks and hides the OS cursor (`CursorGrabMode::Locked`, fallback `Confined`),
+    /// or releases and shows it when `captured` is `false`.
+    pub fn set_cursor_captured(&mut self, captured: bool) -> bool {
+        self.renderer.set_cursor_captured(captured)
+    }
+
+    /// Returns `true` when the OS cursor is currently captured for mouselook.
+    pub fn is_cursor_captured(&self) -> bool {
+        self.renderer.is_cursor_captured()
+    }
+
+    /// Centers the OS cursor in the window client area (best-effort; ignored if unsupported).
+    pub fn center_cursor(&self) {
+        self.renderer.center_cursor();
     }
 }
 
@@ -112,7 +128,16 @@ impl<G: GameApp> ApplicationHandler for Runner<G> {
                     renderer.refresh_auto_ascii_scale();
                 }
             }
-            WindowEvent::Focused(false) => self.input.on_focus_lost(),
+            WindowEvent::Focused(focused) => {
+                if focused {
+                    self.input.on_focus_gained();
+                } else {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.set_cursor_captured(false);
+                    }
+                    self.input.on_focus_lost();
+                }
+            }
             WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
                 self.input.on_text_commit(&text);
             }
@@ -163,6 +188,17 @@ impl<G: GameApp> ApplicationHandler for Runner<G> {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            self.input.on_raw_mouse_motion(dx, dy);
         }
     }
 }

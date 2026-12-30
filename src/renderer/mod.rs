@@ -26,7 +26,7 @@ use crate::vfx::{VfxBeamGpu, VfxDrawList, VfxQuadGpu, VfxUniforms};
 use crate::visibility::{VisibilityField, VISIBILITY_RAY_COUNT};
 use bytemuck::Zeroable;
 use config::{InteriorVolumeGpu, LosUniformState};
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use passes::{
     run_post_passes, run_scene_pass, run_shadow_pass, run_ui_pass, run_vfx_pass, PropBatchSlice,
     ScenePassInputs, ShadowPassInputs, SkinnedGroupSlice, VfxPassInputs, VfxPassRanges,
@@ -40,8 +40,8 @@ use targets::{
     MAX_SHADOW_SPOT_LIGHTS, SHADOW_FAR, SHADOW_NEAR,
 };
 use wgpu::util::DeviceExt;
-use winit::dpi::PhysicalSize;
-use winit::window::Window;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::window::{CursorGrabMode, Window};
 
 const INITIAL_PROP_INSTANCE_CAPACITY: usize = 256;
 const INITIAL_STATIC_DRAW_CAPACITY: usize = 32;
@@ -89,10 +89,18 @@ struct ResolvedCamera {
 fn resolve_camera(frame: &FrameParams, aspect: f32) -> ResolvedCamera {
     let (eye, view, fov_deg) = if let Some(ov) = frame.camera_override {
         let dir = (ov.target - ov.eye).normalize_or_zero();
-        let up = if dir.dot(Vec3::Y).abs() > 0.999 {
+        let base_up = if dir.dot(Vec3::Y).abs() > 0.999 {
             Vec3::NEG_Z
         } else {
             Vec3::Y
+        };
+        let up = if ov.roll_rad.is_finite()
+            && ov.roll_rad.abs() > 1e-6
+            && dir.length_squared() > 1e-6
+        {
+            Quat::from_axis_angle(dir, ov.roll_rad) * base_up
+        } else {
+            base_up
         };
         let view = glam::camera::rh::view::look_at_mat4(ov.eye, ov.target, up);
         (ov.eye, view, ov.fov_deg)
@@ -373,6 +381,7 @@ pub struct Renderer {
     queued_ui: UiDrawList,
     previews: Vec<PreviewTarget>,
     last_frame_stats: FrameStats,
+    cursor_captured: bool,
 }
 
 impl Renderer {
@@ -681,7 +690,51 @@ impl Renderer {
             queued_ui: UiDrawList::new(),
             previews: Vec::new(),
             last_frame_stats: FrameStats::default(),
+            cursor_captured: false,
         }
+    }
+
+    /// Returns `true` when the OS cursor is currently grabbed and hidden for mouselook.
+    pub fn is_cursor_captured(&self) -> bool {
+        self.cursor_captured
+    }
+
+    /// Locks and hides the OS cursor (`CursorGrabMode::Locked`, falling back to
+    /// `CursorGrabMode::Confined`), or releases and shows it when `captured` is `false`.
+    /// Returns the resulting capture state.
+    pub fn set_cursor_captured(&mut self, captured: bool) -> bool {
+        if captured == self.cursor_captured {
+            return self.cursor_captured;
+        }
+        if captured {
+            let grabbed = self
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined))
+                .is_ok();
+            if grabbed {
+                self.window.set_cursor_visible(false);
+                self.cursor_captured = true;
+            } else {
+                let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+                self.window.set_cursor_visible(true);
+                self.cursor_captured = false;
+            }
+        } else {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            self.window.set_cursor_visible(true);
+            self.cursor_captured = false;
+        }
+        self.cursor_captured
+    }
+
+    /// Moves the OS cursor to the center of the window client area (best-effort).
+    pub fn center_cursor(&self) {
+        let cx = self.config.width as f64 * 0.5;
+        let cy = self.config.height as f64 * 0.5;
+        let _ = self
+            .window
+            .set_cursor_position(PhysicalPosition::new(cx, cy));
     }
 
     /// Returns per-frame rendering counters from the most recently submitted frame.
@@ -2702,5 +2755,24 @@ mod tests {
         assert!((corner_ndc.x - 1.0).abs() < 1e-5);
         assert!((corner_ndc.y + 1.0).abs() < 1e-5);
         assert!((corner_ndc.z - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn camera_override_roll_banks_up_and_right_axes() {
+        let mut frame = FrameParams::new(
+            crate::camera::OrbitCamera::new(Vec3::ZERO),
+            Vec3::ZERO,
+            Vec2::ZERO,
+            0.0,
+        );
+        frame.camera_override = Some(
+            CameraOverride::new(Vec3::new(0.0, 1.5, 3.0), Vec3::new(0.0, 1.5, 0.0), 60.0)
+                .with_roll(0.25),
+        );
+        let cam = resolve_camera(&frame, 16.0 / 9.0);
+        // Looking along -Z with positive roll banks camera top toward +X (right) and right axis slightly down (-Y).
+        assert!(cam.cam_up.x > 0.20, "expected rolled up.x > 0.20, got {:?}", cam.cam_up);
+        assert!(cam.cam_right.y < -0.20, "expected rolled right.y < -0.20, got {:?}", cam.cam_right);
+        assert!((cam.cam_up.dot(cam.cam_right)).abs() < 1e-4);
     }
 }
