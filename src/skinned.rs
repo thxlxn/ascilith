@@ -517,6 +517,9 @@ struct ClipCursor {
     looping: bool,
     blend: f32,
     blend_duration: f32,
+    sync_clip: Option<usize>,
+    sync_weight: f32,
+    sync_phase: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -547,6 +550,32 @@ impl CrossfadeTrack {
         }
     }
 
+    fn current_sync_clip(&self) -> Option<usize> {
+        if self.len == 0 {
+            None
+        } else {
+            self.slots[self.len - 1].and_then(|s| s.sync_clip)
+        }
+    }
+
+    fn current_sync_weight(&self) -> f32 {
+        if self.len == 0 {
+            0.0
+        } else {
+            self.slots[self.len - 1]
+                .map(|s| if s.sync_clip.is_some() { s.sync_weight } else { 0.0 })
+                .unwrap_or(0.0)
+        }
+    }
+
+    fn current_sync_phase(&self) -> f32 {
+        if self.len == 0 {
+            0.0
+        } else {
+            self.slots[self.len - 1].map(|s| s.sync_phase).unwrap_or(0.0)
+        }
+    }
+
     fn current_time(&self) -> f32 {
         if self.len == 0 {
             0.0
@@ -574,6 +603,20 @@ impl CrossfadeTrack {
         }
     }
 
+    fn push_slot(&mut self, cursor: ClipCursor) {
+        if self.len == MAX_CROSSFADE_SLOTS {
+            for i in 1..MAX_CROSSFADE_SLOTS {
+                self.slots[i - 1] = self.slots[i];
+            }
+            if let Some(first) = self.slots[0].as_mut() {
+                first.blend = 1.0;
+            }
+            self.len = MAX_CROSSFADE_SLOTS - 1;
+        }
+        self.slots[self.len] = Some(cursor);
+        self.len += 1;
+    }
+
     fn transition_to(
         &mut self,
         clip: usize,
@@ -590,38 +633,107 @@ impl CrossfadeTrack {
                 looping,
                 blend: 1.0,
                 blend_duration: blend_duration.max(1e-4),
+                sync_clip: None,
+                sync_weight: 0.0,
+                sync_phase: 0.0,
             });
             self.len = 1;
             return;
         }
 
-        if let Some(cur) = self.slots[self.len - 1]
-            && !force_restart
-            && cur.clip == clip
-            && cur.looping == looping
-        {
-            return;
+        let mut start_time = 0.0_f32;
+        if let Some(cur) = self.slots[self.len - 1] {
+            if !force_restart
+                && cur.clip == clip
+                && cur.looping == looping
+                && cur.sync_clip.is_none()
+            {
+                return;
+            }
+            // Preserve stride continuity when returning from a phase-synced pair `(clip, _)`
+            // back to the primary single clip `clip` (e.g. entering ADS while walking forward).
+            if !force_restart && cur.clip == clip && cur.looping == looping && cur.sync_clip.is_some()
+            {
+                start_time = cur.time;
+            }
         }
 
-        if self.len == MAX_CROSSFADE_SLOTS {
-            for i in 1..MAX_CROSSFADE_SLOTS {
-                self.slots[i - 1] = self.slots[i];
-            }
-            if let Some(first) = self.slots[0].as_mut() {
-                first.blend = 1.0;
-            }
-            self.len = MAX_CROSSFADE_SLOTS - 1;
-        }
-
-        self.slots[self.len] = Some(ClipCursor {
+        self.push_slot(ClipCursor {
             clip,
-            time: 0.0,
+            time: start_time,
             speed: self.active_speed,
             looping,
             blend: 0.0,
             blend_duration: blend_duration.max(1e-4),
+            sync_clip: None,
+            sync_weight: 0.0,
+            sync_phase: 0.0,
         });
-        self.len += 1;
+    }
+
+    fn transition_to_blend_pair(
+        &mut self,
+        clip_a: usize,
+        clip_b: usize,
+        weight_b: f32,
+        blend_duration: f32,
+        clips: &[AnimClip],
+    ) {
+        let w = weight_b.clamp(0.0, 1.0);
+        if clip_a == clip_b {
+            self.transition_to(clip_a, true, blend_duration, false);
+            return;
+        }
+
+        if self.len > 0
+            && let Some(cur) = self.slots[self.len - 1].as_mut()
+            && cur.clip == clip_a
+            && cur.sync_clip == Some(clip_b)
+        {
+            cur.sync_weight = w;
+            return;
+        }
+
+        let dur_a = clips.get(clip_a).map(|c| c.duration).unwrap_or(0.0);
+        let start_phase = if self.len > 0
+            && let Some(cur) = self.slots[self.len - 1]
+            && cur.clip == clip_a
+            && dur_a > 1e-4
+        {
+            (cur.time / dur_a).rem_euclid(1.0)
+        } else {
+            0.0
+        };
+        let start_time = start_phase * dur_a;
+
+        if self.len == 0 || blend_duration <= 1e-4 {
+            self.slots = [None; MAX_CROSSFADE_SLOTS];
+            self.slots[0] = Some(ClipCursor {
+                clip: clip_a,
+                time: start_time,
+                speed: self.active_speed,
+                looping: true,
+                blend: 1.0,
+                blend_duration: blend_duration.max(1e-4),
+                sync_clip: Some(clip_b),
+                sync_weight: w,
+                sync_phase: start_phase,
+            });
+            self.len = 1;
+            return;
+        }
+
+        self.push_slot(ClipCursor {
+            clip: clip_a,
+            time: start_time,
+            speed: self.active_speed,
+            looping: true,
+            blend: 0.0,
+            blend_duration: blend_duration.max(1e-4),
+            sync_clip: Some(clip_b),
+            sync_weight: w,
+            sync_phase: start_phase,
+        });
     }
 
     fn advance(&mut self, clips: &[AnimClip], dt: f32) {
@@ -631,17 +743,34 @@ impl CrossfadeTrack {
         let mut prune_before = 0usize;
         for i in 0..self.len {
             if let Some(slot) = self.slots[i].as_mut() {
-                let dur = clips.get(slot.clip).map(|c| c.duration).unwrap_or(0.0);
-                let next_t = slot.time + dt * slot.speed;
-                slot.time = if slot.looping {
-                    if dur > 1e-4 {
-                        next_t.rem_euclid(dur)
+                let dur_a = clips.get(slot.clip).map(|c| c.duration).unwrap_or(0.0);
+                if let Some(clip_b) = slot.sync_clip {
+                    let dur_b = clips.get(clip_b).map(|c| c.duration).unwrap_or(dur_a);
+                    let blended_dur = dur_a + (dur_b - dur_a) * slot.sync_weight.clamp(0.0, 1.0);
+                    if blended_dur > 1e-4 {
+                        slot.sync_phase =
+                            (slot.sync_phase + dt * slot.speed / blended_dur).rem_euclid(1.0);
+                    } else {
+                        slot.sync_phase = 0.0;
+                    }
+                    slot.time = slot.sync_phase * dur_a;
+                } else {
+                    let next_t = slot.time + dt * slot.speed;
+                    slot.time = if slot.looping {
+                        if dur_a > 1e-4 {
+                            next_t.rem_euclid(dur_a)
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        next_t.clamp(0.0, dur_a.max(0.0))
+                    };
+                    slot.sync_phase = if dur_a > 1e-4 {
+                        (slot.time / dur_a).clamp(0.0, 1.0)
                     } else {
                         0.0
-                    }
-                } else {
-                    next_t.clamp(0.0, dur.max(0.0))
-                };
+                    };
+                }
 
                 if i > 0 {
                     slot.blend = (slot.blend + dt / slot.blend_duration.max(1e-4)).min(1.0);
@@ -665,12 +794,53 @@ impl CrossfadeTrack {
         }
     }
 
+    fn evaluate_slot_into(
+        slot: ClipCursor,
+        nodes: &[NodeData],
+        clips: &[AnimClip],
+        dst_trs: &mut [JointTrs],
+        aux_trs: Option<&mut [JointTrs]>,
+    ) {
+        if let Some(clip_b) = slot.sync_clip {
+            let w = slot.sync_weight.clamp(0.0, 1.0);
+            let clip_a_ref = clips.get(slot.clip);
+            let clip_b_ref = clips.get(clip_b);
+            let dur_a = clip_a_ref.map(|c| c.duration).unwrap_or(0.0);
+            let dur_b = clip_b_ref.map(|c| c.duration).unwrap_or(0.0);
+            let t_a = slot.sync_phase * dur_a;
+            let t_b = slot.sync_phase * dur_b;
+
+            if w <= 1e-5 {
+                sample_clip_trs(nodes, clip_a_ref, t_a, true, dst_trs);
+            } else if w >= 1.0 - 1e-5 {
+                sample_clip_trs(nodes, clip_b_ref, t_b, true, dst_trs);
+            } else if let Some(aux) = aux_trs {
+                sample_clip_trs(nodes, clip_a_ref, t_a, true, dst_trs);
+                sample_clip_trs(nodes, clip_b_ref, t_b, true, aux);
+                for (dst, &src) in dst_trs.iter_mut().zip(aux.iter()) {
+                    *dst = dst.blend(src, w);
+                }
+            } else {
+                sample_clip_trs(nodes, clip_a_ref, t_a, true, dst_trs);
+            }
+        } else {
+            sample_clip_trs(
+                nodes,
+                clips.get(slot.clip),
+                slot.time,
+                slot.looping,
+                dst_trs,
+            );
+        }
+    }
+
     fn evaluate_into(
         &self,
         nodes: &[NodeData],
         clips: &[AnimClip],
         out_trs: &mut [JointTrs],
         scratch_trs: &mut [JointTrs],
+        mut pair_aux_trs: Option<&mut [JointTrs]>,
     ) {
         if self.len == 0 {
             for (dst, node) in out_trs.iter_mut().zip(nodes.iter()) {
@@ -680,13 +850,7 @@ impl CrossfadeTrack {
         }
 
         if let Some(first) = self.slots[0] {
-            sample_clip_trs(
-                nodes,
-                clips.get(first.clip),
-                first.time,
-                first.looping,
-                out_trs,
-            );
+            Self::evaluate_slot_into(first, nodes, clips, out_trs, Some(scratch_trs));
         }
 
         for slot in self.slots[1..self.len].iter().flatten() {
@@ -694,12 +858,12 @@ impl CrossfadeTrack {
             if alpha <= 1e-5 {
                 continue;
             }
-            sample_clip_trs(
+            Self::evaluate_slot_into(
+                *slot,
                 nodes,
-                clips.get(slot.clip),
-                slot.time,
-                slot.looping,
+                clips,
                 scratch_trs,
+                pair_aux_trs.as_deref_mut(),
             );
             for (dst, &src) in out_trs.iter_mut().zip(scratch_trs.iter()) {
                 *dst = dst.blend(src, alpha);
@@ -964,7 +1128,46 @@ impl PoseStack {
             .transition_to(clip, looping, blend_duration, true);
     }
 
-    /// Sets the playback speed multiplier for the active Layer 0 locomotion clip.
+    /// Transitions Layer 0 to a phase-synchronized 2-clip continuous blend pair (`clip_a` at
+    /// `1.0 - weight_b` and `clip_b` at `weight_b`), sharing a single normalized cycle phase
+    /// (`0.0..1.0`) so cyclical strides (such as `walk` <-> `run`) stay locked in stride across
+    /// speed transitions. If Layer 0 is already playing this pair, updates `weight_b` in place
+    /// with zero restart or crossfade pop.
+    pub fn set_base_blend_pair(
+        &mut self,
+        model: &SkinnedModel,
+        clip_a: usize,
+        clip_b: usize,
+        weight_b: f32,
+        blend_duration: f32,
+    ) {
+        self.set_base_blend_pair_in_skeleton(
+            &model.skeleton,
+            clip_a,
+            clip_b,
+            weight_b,
+            blend_duration,
+        );
+    }
+
+    pub(crate) fn set_base_blend_pair_in_skeleton(
+        &mut self,
+        skeleton: &Skeleton,
+        clip_a: usize,
+        clip_b: usize,
+        weight_b: f32,
+        blend_duration: f32,
+    ) {
+        self.base_track.transition_to_blend_pair(
+            clip_a,
+            clip_b,
+            weight_b,
+            blend_duration,
+            &skeleton.clips,
+        );
+    }
+
+    /// Sets the playback speed multiplier for the active Layer 0 locomotion clip or blend pair.
     pub fn set_base_speed(&mut self, speed: f32) {
         self.base_track.set_speed(speed);
     }
@@ -972,6 +1175,21 @@ impl PoseStack {
     /// Currently active primary clip index on Layer 0, if set.
     pub fn base_clip(&self) -> Option<usize> {
         self.base_track.current_clip()
+    }
+
+    /// Secondary clip index if Layer 0 is currently playing a phase-synced blend pair.
+    pub fn base_sync_clip(&self) -> Option<usize> {
+        self.base_track.current_sync_clip()
+    }
+
+    /// Blend weight (`0.0..=1.0`) of the secondary clip in an active Layer 0 blend pair.
+    pub fn base_blend_weight(&self) -> f32 {
+        self.base_track.current_sync_weight()
+    }
+
+    /// Normalized cycle phase (`0.0..=1.0`) of the active Layer 0 locomotion track.
+    pub fn base_phase(&self) -> f32 {
+        self.base_track.current_sync_phase()
     }
 
     /// Playback time (seconds) of the primary Layer 0 clip.
@@ -1480,6 +1698,7 @@ impl PoseStack {
                 clips,
                 &mut out_pose.pose_trs,
                 &mut out_pose.scratch_trs,
+                Some(&mut out_pose.layer_trs),
             );
 
             // Layer 1: Masked upper-body stance override
@@ -1490,6 +1709,7 @@ impl PoseStack {
                     clips,
                     &mut out_pose.layer_trs,
                     &mut out_pose.scratch_trs,
+                    None,
                 );
                 for i in 0..n {
                     let eff = (layer_w * self.upper_stance_mask.node_weight(i)).clamp(0.0, 1.0);
@@ -3153,5 +3373,180 @@ mod tests {
                 && (h_fwd.x - yaw.sin() * pitch.cos()).abs() < 1e-4,
             "Head look-at direction mismatch: fwd={h_fwd:?}"
         );
+    }
+
+    #[test]
+    fn pose_stack_phase_synced_base_blend_pair_syncs_different_durations_with_zero_allocs() {
+        // Clip 0 (walk): 2.0s duration, LeftUpLeg (node 8) sweeps 0.0 -> +0.4 rad across cycle.
+        let clip_walk = AnimClip {
+            name: "walk".to_string(),
+            duration: 2.0,
+            channels: vec![AnimChannel {
+                target_node: 8,
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 2.0],
+                values: ChannelValues::Rotations(vec![
+                    Quat::from_rotation_x(0.0),
+                    Quat::from_rotation_x(0.4),
+                ]),
+            }],
+        };
+        // Clip 1 (run): 1.0s duration, LeftUpLeg (node 8) sweeps 0.0 -> +1.2 rad across cycle.
+        let clip_run = AnimClip {
+            name: "run".to_string(),
+            duration: 1.0,
+            channels: vec![AnimChannel {
+                target_node: 8,
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 1.0],
+                values: ChannelValues::Rotations(vec![
+                    Quat::from_rotation_x(0.0),
+                    Quat::from_rotation_x(1.2),
+                ]),
+            }],
+        };
+        // Clip 2 (idle): 1.0s duration, LeftUpLeg (node 8) at identity.
+        let clip_idle = AnimClip {
+            name: "idle".to_string(),
+            duration: 1.0,
+            channels: vec![AnimChannel {
+                target_node: 8,
+                interpolation: Interpolation::Linear,
+                times: vec![0.0, 1.0],
+                values: ChannelValues::Rotations(vec![Quat::IDENTITY, Quat::IDENTITY]),
+            }],
+        };
+
+        let skel = build_mixamo_test_skeleton("mixamorig:", vec![clip_walk, clip_run, clip_idle]);
+        let mut stack = PoseStack::new_for_skeleton(&skel);
+        let mut pose = SkinnedPose::new();
+
+        // Start in idle, then crossfade into 50/50 phase-synced walk<->run blend pair.
+        stack.set_base_clip(2, true, 0.0);
+        stack.evaluate_skeleton_with_procedural(&skel, &mut pose, |_| {});
+        let pal_ptr = pose.palette.as_ptr();
+        let trs_ptr = pose.pose_trs.as_ptr();
+
+        // Blended duration at w=0.5 is 0.5*2.0 + 0.5*1.0 = 1.5s.
+        stack.set_base_blend_pair_in_skeleton(&skel, 0, 1, 0.5, 0.2);
+        assert_eq!(stack.base_clip(), Some(0));
+        assert_eq!(stack.base_sync_clip(), Some(1));
+        assert!((stack.base_blend_weight() - 0.5).abs() < 1e-5);
+
+        // Advance 0.75s -> completes 0.2s crossfade AND reaches exact phase 0.5 (0.75 / 1.5)!
+        // At phase 0.5: walk = +0.2 rad, run = +0.6 rad -> 50/50 blend = +0.4 rad.
+        stack.advance_with_skeleton(&skel, 0.75);
+        assert!((stack.base_phase() - 0.5).abs() < 1e-4);
+        stack.evaluate_skeleton_with_procedural(&skel, &mut pose, |_| {});
+        let leg_mid = pose.joint_local_trs_in_skeleton(&skel, 7).unwrap().rotation;
+        assert!(
+            leg_mid.dot(Quat::from_rotation_x(0.4)).abs() > 0.9999,
+            "expected +0.4 rad X at 50/50 phase=0.5, got {leg_mid:?}"
+        );
+
+        // Updating weight in place to 1.0 must NOT restart phase or trigger a new crossfade slot!
+        stack.set_base_blend_pair_in_skeleton(&skel, 0, 1, 1.0, 0.2);
+        assert_eq!(stack.base_fading_count(), 0);
+        assert!((stack.base_phase() - 0.5).abs() < 1e-4);
+        stack.evaluate_skeleton_with_procedural(&skel, &mut pose, |_| {});
+        let leg_run = pose.joint_local_trs_in_skeleton(&skel, 7).unwrap().rotation;
+        assert!(
+            leg_run.dot(Quat::from_rotation_x(0.6)).abs() > 0.9999,
+            "expected +0.6 rad X at run w=1.0 phase=0.5, got {leg_run:?}"
+        );
+
+        // Confirm zero heap reallocations across blend-pair crossfades and evaluations.
+        assert_eq!(pose.palette.as_ptr(), pal_ptr);
+        assert_eq!(pose.pose_trs.as_ptr(), trs_ptr);
+    }
+
+    #[test]
+    fn aim_strafe_hips_normalization_and_spine_counter_twist_keep_upper_body_locked_without_roll() {
+        // Reproduce Mixamo Armature (+90° X) -> Hips (-90° X + baked ±84° strafe yaw)
+        // + residual Spine/Spine1 leak (-9.5° / +8.7°), then verify:
+        // 1. Pass 1 normalizes Hips to target ±30° pelvis turn
+        // 2. Pass 2 counter-twists Spine (40%) / Spine1 (35%) / Spine2 (25%) so Spine2 hits 0.0°
+        // 3. Pass 3 applies -43° weapon aim yaw offset -> Spine2 sits at exact -43°
+        // 4. Pass 4 pitches vertically ±50° with ZERO roll and ZERO horizontal aim drift!
+        let mut skel = build_mixamo_test_skeleton("mixamorig:", Vec::new());
+        skel.nodes[0].base_trs.rotation = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let stack = PoseStack::new_for_skeleton(&skel);
+        let mut pose = SkinnedPose::new();
+
+        for (baked_hips_deg, residual_deg, target_pelvis_deg, aim_pitch_deg) in [
+            (83.4_f32, -9.5_f32, 30.0_f32, 50.0_f32),
+            (-84.2_f32, 8.7_f32, -30.0_f32, -45.0_f32),
+        ] {
+            // Hips base rotation: undo Armature +90°X and apply baked strafe yaw in model space
+            skel.nodes[4].base_trs.rotation = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+                * Quat::from_rotation_y(baked_hips_deg.to_radians());
+            // Residual lower-body strafe spine leak on Spine (node 3) and Spine1 (node 2)
+            skel.nodes[3].base_trs.rotation =
+                Quat::from_rotation_y((residual_deg * 0.4).to_radians());
+            skel.nodes[2].base_trs.rotation =
+                Quat::from_rotation_y((residual_deg * 0.6).to_radians());
+            skel.nodes[1].base_trs.rotation = Quat::IDENTITY;
+            // RightArm (node 7) points +43° left of Spine2 so -43° aim_spine_yaw_offset_deg aims straight +Z
+            skel.nodes[7].base_trs.rotation = Quat::from_rotation_y(43.0_f32.to_radians());
+
+            let aim_pitch_rad = aim_pitch_deg.to_radians();
+            stack.evaluate_skeleton_with_procedural(&skel, &mut pose, |ctx| {
+                let hips = ctx.find_joint("Hips").unwrap();
+                let spine = ctx.find_joint("Spine").unwrap();
+                let spine1 = ctx.find_joint("Spine1").unwrap();
+                let spine2 = ctx.find_joint("Spine2").unwrap();
+
+                // Pass 1: Normalize Hips to target pelvis angle
+                let hf = ctx.joint_model_rotation(hips).unwrap() * Vec3::Z;
+                let baked_yaw = hf.x.atan2(hf.z);
+                let delta = target_pelvis_deg.to_radians() - baked_yaw;
+                ctx.apply_model_rotation(hips, Quat::from_rotation_y(delta));
+
+                // Pass 2: 40/35/25 Spine counter-twist canceling net Hips + residual leak
+                let s2f = ctx.joint_model_rotation(spine2).unwrap() * Vec3::Z;
+                let pre_aim_s2_yaw = s2f.x.atan2(s2f.z);
+                for (j, frac) in [(spine, 0.40_f32), (spine1, 0.35_f32), (spine2, 0.25_f32)] {
+                    ctx.apply_model_rotation(j, Quat::from_rotation_y(-pre_aim_s2_yaw * frac));
+                }
+
+                // Pass 3: -43° weapon aim yaw offset
+                for (j, frac) in [(spine, 0.30_f32), (spine1, 0.35_f32), (spine2, 0.35_f32)] {
+                    ctx.apply_local_rotation(j, Quat::from_rotation_y(-43.0_f32.to_radians() * frac));
+                }
+
+                // Pass 4: Model-space vertical aim pitch
+                for (j, frac) in [(spine, 0.30_f32), (spine1, 0.35_f32), (spine2, 0.35_f32)] {
+                    ctx.apply_model_rotation(j, Quat::from_rotation_x(-aim_pitch_rad * frac));
+                }
+            });
+
+            // Verify Hips sits at exact target pelvis angle (±30°)
+            let hips_mat = pose.joint_model_matrix(skel.find_joint("Hips").unwrap());
+            let hips_fwd = hips_mat.transform_vector3(Vec3::Z).normalize();
+            let final_hips_deg = hips_fwd.x.atan2(hips_fwd.z).to_degrees();
+            assert!(
+                (final_hips_deg - target_pelvis_deg).abs() < 1e-3,
+                "Hips yaw mismatch: got {final_hips_deg} expected {target_pelvis_deg}"
+            );
+
+            // Verify RightArm (aim vector) points dead center along YZ aim plane with ZERO drift & ZERO roll!
+            let arm_mat = pose.joint_model_matrix(skel.find_joint("RightArm").unwrap());
+            let fwd = arm_mat.transform_vector3(Vec3::Z).normalize();
+            let left = arm_mat.transform_vector3(Vec3::X).normalize();
+            let up = arm_mat.transform_vector3(Vec3::Y).normalize();
+            assert!(
+                fwd.x.abs() < 1e-4,
+                "Strafe + pitch induced horizontal aim drift: fwd={fwd:?}"
+            );
+            assert!(
+                (fwd.y - aim_pitch_rad.sin()).abs() < 1e-4
+                    && (fwd.z - aim_pitch_rad.cos()).abs() < 1e-4,
+                "Strafe + pitch vertical angle mismatch: fwd={fwd:?}"
+            );
+            assert!(
+                left.y.abs() < 1e-4 && up.x.abs() < 1e-4,
+                "Strafe + pitch induced sideways roll: up={up:?} left={left:?}"
+            );
+        }
     }
 }

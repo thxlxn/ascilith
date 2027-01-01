@@ -9,6 +9,8 @@
 
 /// Zoom-adaptive monospace font atlas and ASCII pass parameters.
 pub mod atlas;
+/// Reusable 2D/3D game audio engine with mixer buses, spatial tracking, and shared reverb send.
+pub mod audio;
 /// Damped orbital top-down camera, frustum extraction, and ray/plane projection.
 pub mod camera;
 /// Frame-scoped keyboard, text, mouse button, cursor, and scroll input state.
