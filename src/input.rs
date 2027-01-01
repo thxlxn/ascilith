@@ -150,6 +150,17 @@ impl InputState {
         }
     }
 
+    pub(crate) fn on_modifiers_changed(&mut self, alt_down: bool) {
+        if !alt_down {
+            if self.keys_held.remove(&KeyCode::AltLeft) {
+                self.keys_released.insert(KeyCode::AltLeft);
+            }
+            if self.keys_held.remove(&KeyCode::AltRight) {
+                self.keys_released.insert(KeyCode::AltRight);
+            }
+        }
+    }
+
     pub(crate) fn on_text_commit(&mut self, text: &str) {
         self.append_printable(text);
     }
@@ -313,5 +324,22 @@ mod tests {
         assert!(input.is_focused());
         input.on_raw_mouse_motion(3.0, -2.0);
         assert_eq!(input.raw_mouse_delta(), Vec2::new(3.0, -2.0));
+    }
+
+    #[test]
+    fn modifiers_changed_clears_stale_alt_state() {
+        let mut input = InputState::default();
+        input.on_key(
+            PhysicalKey::Code(KeyCode::AltLeft),
+            ElementState::Pressed,
+            false,
+            None,
+        );
+        assert!(input.key_held(KeyCode::AltLeft));
+        input.end_frame();
+
+        input.on_modifiers_changed(false);
+        assert!(!input.key_held(KeyCode::AltLeft));
+        assert!(input.key_released(KeyCode::AltLeft));
     }
 }

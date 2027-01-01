@@ -141,6 +141,9 @@ impl<G: GameApp> ApplicationHandler for Runner<G> {
             WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
                 self.input.on_text_commit(&text);
             }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.input.on_modifiers_changed(mods.state().alt_key());
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.input.on_key(
                     event.physical_key,
