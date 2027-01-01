@@ -1,10 +1,14 @@
 struct SceneUniforms {
     view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
     spot_shadow_vp: array<mat4x4<f32>, 2>,
     dir_shadow_vp: mat4x4<f32>,
     dir_shadow_params: vec4<f32>, // x = enabled (0/1), y = 1/DIR_SHADOW_SIZE, z = shadow_min, w = 0.0
     exp_fog_color: vec4<f32>,     // rgb = exp2 fog color, w = ambient_strength
-    exp_fog_params: vec4<f32>,    // x = density, y = start_dist, z = radial_fog_mix, w = 0.0
+    exp_fog_params: vec4<f32>,    // x = density, y = start_dist, z = radial_fog_mix, w = light_haze_strength
+    height_fog_params: vec4<f32>, // x = height_fog_density, y = height_fog_base_y, z = height_fog_falloff, w = sky_gradient_enabled
+    sky_zenith_bounce: vec4<f32>, // rgb = sky_zenith_color, w = point_bounce_strength
+    bounce_rim_params: vec4<f32>, // x = point_bounce_radius_scale, y = rim_strength, zw = 0.0
     cam_pos: vec4<f32>,           // xyz = camera eye, w = elapsed time
     fog_motion: vec4<f32>,        // xy = lagging wake (xz), zw = player pos (xz)
     env_params: vec4<f32>,        // x = fog_enabled, y = los_enabled, z = shadow_near, w = shadow_far
@@ -16,7 +20,7 @@ struct SceneUniforms {
     ambient_sky: vec4<f32>,       // rgb = hemisphere sky ambient
     key_dir: vec4<f32>,           // xyz = normalized directional key fill dir
     key_color: vec4<f32>,         // rgb = directional key fill color
-    rim_color: vec4<f32>,         // rgb = fresnel rim color
+    rim_color: vec4<f32>,         // rgb = legacy fresnel rim color override
     los_origin_range: vec4<f32>,  // xyz = origin, w = max_range
     los_aim_cone: vec4<f32>,      // xy = aim_dir_xz, z = cone_inner_cos, w = cone_outer_cos
     los_params: vec4<f32>,        // x = peripheral_radius, yzw = 0.0
@@ -352,6 +356,11 @@ fn sample_spot_shadow(
     return mix(0.03, 1.0, lit * (1.0 / 9.0));
 }
 
+struct LightEval {
+    direct: vec3<f32>,
+    bounce: vec3<f32>,
+};
+
 fn eval_light_shaded(
     pos: vec3<f32>,
     n: vec3<f32>,
@@ -360,100 +369,172 @@ fn eval_light_shaded(
     albedo: vec3<f32>,
     roughness: f32,
     metallic: f32,
-) -> vec3<f32> {
+) -> LightEval {
     let to_light = l.pos_radius.xyz - pos;
     let dist_sq = dot(to_light, to_light);
     let radius = max(l.pos_radius.w, 0.05);
-    let max_r = radius * 4.5;
-    if dist_sq > max_r * max_r {
-        return vec3<f32>(0.0);
+    let core_max_r = radius * 4.5;
+    let is_spot = dot(l.direction, l.direction) > 0.5;
+    let bounce_str = select(max(uniforms.sky_zenith_bounce.w, 0.0), 0.0, is_spot);
+    let bounce_scale = clamp(uniforms.bounce_rim_params.x, 1.0, 5.0);
+    let max_eval_r = select(core_max_r, core_max_r * bounce_scale, bounce_str > 0.0001);
+    if dist_sq > max_eval_r * max_eval_r {
+        return LightEval(vec3<f32>(0.0), vec3<f32>(0.0));
     }
     let dist = sqrt(dist_sq);
     let dir = to_light / max(dist, 0.0001);
 
     var cone_gain = 1.0;
-    if dot(l.direction, l.direction) > 0.5 {
+    if is_spot {
         let spot_dir = normalize(l.direction);
         let cos_theta = dot(-dir, spot_dir);
         if cos_theta <= l.outer_cos {
-            return vec3<f32>(0.0);
+            return LightEval(vec3<f32>(0.0), vec3<f32>(0.0));
         }
-        let cone_t = smoothstep(l.outer_cos, max(l.inner_cos, l.outer_cos + 0.0005), cos_theta);
-        cone_gain = cone_t * mix(0.55, 1.0, cone_t);
+        let inner_c = max(l.inner_cos, l.outer_cos + 0.0005);
+        let spill = smoothstep(l.outer_cos, mix(l.outer_cos, inner_c, 0.58), cos_theta);
+        let hotspot = smoothstep(mix(l.outer_cos, inner_c, 0.45), inner_c, cos_theta);
+        cone_gain = spill * 0.30 + hotspot * hotspot * 0.88;
     }
 
-    let u = dist / max_r;
-    let win = clamp(1.0 - u * u, 0.0, 1.0);
-    let atten = (win * win) / (1.0 + (dist / radius) * (dist / radius) * 1.85 + 0.08 * dist);
+    var direct_out = vec3<f32>(0.0);
+    if dist < core_max_r {
+        let u = dist / core_max_r;
+        let win = clamp(1.0 - u * u, 0.0, 1.0);
+        let atten = (win * win) / (1.0 + (dist / radius) * (dist / radius) * 1.85 + 0.08 * dist);
 
-    let ndl = max(dot(n, dir), 0.0);
-    let ndv = max(dot(n, view_dir), 0.0);
-    let smooth_f = clamp(1.0 - roughness, 0.0, 1.0);
-    let spec_exp = mix(20.0, 76.0, smooth_f * smooth_f);
+        let ndl = max(dot(n, dir), 0.0);
+        let ndv = max(dot(n, view_dir), 0.0);
+        let smooth_f = clamp(1.0 - roughness, 0.0, 1.0);
+        let spec_exp = mix(20.0, 76.0, smooth_f * smooth_f);
 
-    var spec_term = 0.0;
-    if ndl > 0.0 {
-        let h = dir + view_dir;
-        let h_len = length(h);
-        if h_len > 0.0001 {
-            let half_vec = h / h_len;
-            let ndh = max(dot(n, half_vec), 0.0);
-            // Subtle non-plastic specular response for weathered concrete and dark metal
-            let base_spec = mix(0.035, 0.24, smooth_f * smooth_f);
-            let metal_spec = mix(base_spec, 0.42, metallic);
-            spec_term = pow(ndh, spec_exp) * metal_spec;
+        var spec_term = 0.0;
+        if ndl > 0.0 {
+            let h = dir + view_dir;
+            let h_len = length(h);
+            if h_len > 0.0001 {
+                let half_vec = h / h_len;
+                let ndh = max(dot(n, half_vec), 0.0);
+                // Subtle non-plastic specular response for weathered concrete and dark metal
+                let base_spec = mix(0.035, 0.24, smooth_f * smooth_f);
+                let metal_spec = mix(base_spec, 0.42, metallic);
+                spec_term = pow(ndh, spec_exp) * metal_spec;
+            }
         }
+
+        // Grazing harsh rim highlights caught from local light sources
+        let fresnel = pow(1.0 - ndv, 3.4);
+        let rim_wrap = smoothstep(-0.18, 0.45, dot(n, dir));
+        let local_rim = fresnel * rim_wrap * mix(0.11, 0.26, metallic * 0.65 + smooth_f * 0.35);
+
+        let diff_col = albedo * (1.0 - metallic * 0.45) * ndl;
+        let spec_tint = mix(vec3<f32>(0.85, 0.88, 0.90), max(albedo, vec3<f32>(0.18)), metallic * 0.75);
+        let spec_col = spec_tint * (spec_term + local_rim);
+        direct_out = l.color_fog.rgb * (diff_col + spec_col) * atten * cone_gain;
     }
 
-    // Grazing harsh rim highlights caught from local light sources
-    let fresnel = pow(1.0 - ndv, 3.4);
-    let rim_wrap = smoothstep(-0.18, 0.45, dot(n, dir));
-    let local_rim = fresnel * rim_wrap * mix(0.11, 0.26, metallic * 0.65 + smooth_f * 0.35);
+    var bounce_out = vec3<f32>(0.0);
+    if bounce_str > 0.0001 {
+        let ub = min(dist / max_eval_r, 1.0);
+        let bwin = clamp(1.0 - ub * ub, 0.0, 1.0);
+        let br = radius * bounce_scale;
+        let bounce_atten = (bwin * bwin) / (1.0 + (dist / br) * (dist / br) * 1.15);
+        let wrap_ndl = clamp((dot(n, dir) + 0.42) / 1.42, 0.0, 1.0);
+        bounce_out = l.color_fog.rgb * albedo * (1.0 - metallic * 0.35) * wrap_ndl * (bounce_atten * bounce_str);
+    }
 
-    let diff_col = albedo * (1.0 - metallic * 0.45) * ndl;
-    let spec_tint = mix(vec3<f32>(0.85, 0.88, 0.90), max(albedo, vec3<f32>(0.18)), metallic * 0.75);
-    let spec_col = spec_tint * (spec_term + local_rim);
-    return l.color_fog.rgb * (diff_col + spec_col) * atten * cone_gain;
+    return LightEval(direct_out, bounce_out);
 }
 
-fn compute_exp2_fog(world_pos: vec3<f32>, t: f32) -> f32 {
-    let density = uniforms.exp_fog_params.x;
-    if density <= 0.00001 {
-        return 0.0;
+fn compute_fresnel_rim(n: vec3<f32>, view_dir: vec3<f32>, scale: f32) -> vec3<f32> {
+    let ndv = max(dot(n, view_dir), 0.0);
+    let fresnel = pow(1.0 - ndv, 3.4);
+    if uniforms.exp_fog_params.z > 0.5 {
+        return uniforms.rim_color.rgb * fresnel * (0.18 * scale) * uniforms.exp_fog_color.w;
     }
-    let cam_dist = length(world_pos - uniforms.cam_pos.xyz);
-    let d = max(cam_dist - uniforms.exp_fog_params.y, 0.0);
-    let dd = d * density;
-    var fog = 1.0 - exp(-(dd * dd));
+    let rim_str = uniforms.bounce_rim_params.y;
+    if rim_str <= 0.0001 || scale <= 0.0001 {
+        return vec3<f32>(0.0);
+    }
+    let up_bias = 0.42 + 0.58 * (n.y * 0.5 + 0.5);
+    let atm_mix = uniforms.exp_fog_color.rgb * 0.60 + uniforms.ambient_sky.rgb * 0.40;
+    let safe_tint = max(atm_mix, vec3<f32>(0.024, 0.028, 0.025));
+    let peak = max(safe_tint.r, max(safe_tint.g, safe_tint.b));
+    let norm_tint = safe_tint / max(peak, 0.0001);
+    let env_lift = clamp(0.42 + uniforms.exp_fog_color.w * 0.58, 0.30, 1.25);
+    return norm_tint * (0.26 * rim_str * scale * env_lift) * fresnel * up_bias;
+}
 
-    let drift = value_noise(world_pos.xz * 0.085 + vec2<f32>(t * 0.025, -t * 0.018));
-    fog = clamp(fog * (0.94 + drift * 0.12), 0.0, 1.0);
+// Returns vec4(haze_inscatter_rgb, fog_amt)
+fn compute_exp2_fog(world_pos: vec3<f32>, t: f32) -> vec4<f32> {
+    let density = uniforms.exp_fog_params.x;
+    let hf_density = uniforms.height_fog_params.x;
+    let haze_str = uniforms.exp_fog_params.w;
+    if density <= 0.00001 && hf_density <= 0.00001 && haze_str <= 0.00001 {
+        return vec4<f32>(0.0);
+    }
+    let cam_vec = world_pos - uniforms.cam_pos.xyz;
+    let cam_dist = length(cam_vec);
+    let fog_start = uniforms.exp_fog_params.y;
+    let d = max(cam_dist - fog_start, 0.0);
+    let dd = d * density;
+    let tau_dist = dd * dd;
+
+    var tau_height = 0.0;
+    if hf_density > 0.00001 {
+        let h_above = max(world_pos.y - uniforms.height_fog_params.y, 0.0);
+        let h_weight = exp(-h_above * max(uniforms.height_fog_params.z, 0.001));
+        let d_h = max(cam_dist - fog_start * 0.45, 0.0);
+        tau_height = d_h * hf_density * 0.045 * h_weight;
+    }
+
+    var fog = 1.0 - exp(-(tau_dist + tau_height));
+    let drift = value_noise(world_pos.xz * 0.075 + vec2<f32>(t * 0.022, -t * 0.016));
+    fog = clamp(fog * (0.93 + drift * 0.14), 0.0, 1.0);
 
     var pierce = 0.0;
+    var haze_rgb = vec3<f32>(0.0);
+    let view_ray = cam_vec / max(cam_dist, 0.0001);
+    let air_dist = min(cam_dist * 0.52, 8.5);
+    let air_pos = uniforms.cam_pos.xyz + view_ray * air_dist;
+
     let light_count = uniforms.counts.x;
     for (var i = 0u; i < light_count; i++) {
         let l = point_lights[i];
         if dot(l.direction, l.direction) > 0.5 && l.fog_cone_length > 0.01 {
-            let rel = world_pos - l.pos_radius.xyz;
             let spot_dir = normalize(l.direction);
+            let rel = world_pos - l.pos_radius.xyz;
             let along = dot(rel, spot_dir);
-            if along > 0.0 && along < l.fog_cone_length {
+            if along > 0.25 && along < l.fog_cone_length {
                 let to_p = rel / max(length(rel), 0.0001);
                 let cos_t = dot(to_p, spot_dir);
                 let cone = smoothstep(l.outer_cos, max(l.inner_cos, l.outer_cos + 0.001), cos_t);
-                let axial = 1.0 - smoothstep(l.fog_cone_length * 0.25, l.fog_cone_length, along);
-                pierce = max(pierce, cone * axial * 0.42);
+                let axial = smoothstep(0.25, 2.0, along)
+                    * (1.0 - smoothstep(l.fog_cone_length * 0.28, l.fog_cone_length, along));
+                pierce = max(pierce, cone * axial * 0.16);
+                if haze_str > 0.0001 {
+                    let dust_mod = 0.78 + 0.22 * drift;
+                    let haze_w = cone * axial * haze_str * dust_mod * (0.010 + 0.022 * fog);
+                    haze_rgb += l.color_fog.rgb * haze_w;
+                }
+            }
+            if haze_str > 0.0001 && cam_dist > 1.8 {
+                let air_rel = air_pos - l.pos_radius.xyz;
+                let air_along = dot(air_rel, spot_dir);
+                if air_along > 0.35 && air_along < l.fog_cone_length * 0.85 {
+                    let air_to = air_rel / max(length(air_rel), 0.0001);
+                    let air_cos = dot(air_to, spot_dir);
+                    let air_cone = smoothstep(l.outer_cos, max(l.inner_cos, l.outer_cos + 0.001), air_cos);
+                    let air_axial = smoothstep(0.35, 1.8, air_along)
+                        * (1.0 - smoothstep(l.fog_cone_length * 0.20, l.fog_cone_length * 0.85, air_along));
+                    let air_w = air_cone * air_axial * haze_str * (0.005 + 0.014 * fog);
+                    haze_rgb += l.color_fog.rgb * air_w;
+                }
             }
         }
     }
     fog *= (1.0 - pierce);
-
-    let height_fade = mix(
-        1.0,
-        uniforms.fog_height.z,
-        smoothstep(uniforms.fog_height.x, uniforms.fog_height.y, world_pos.y),
-    );
-    return clamp(fog * height_fade, 0.0, 1.0);
+    return vec4<f32>(haze_rgb, clamp(fog, 0.0, 1.0));
 }
 
 // Legacy radial player-anchored fog (only evaluated when radial_fog_mix > 0)
@@ -610,17 +691,19 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> FragOut 
     let radial_mix = uniforms.exp_fog_params.z;
 
     var fog_amt = 0.0;
+    var haze_rgb = vec3<f32>(0.0);
     var billow = 0.5;
     var rim_wisp = 0.0;
     if fog_on > 0.5 {
         let exp_fog = compute_exp2_fog(in.world_pos, t);
+        haze_rgb = exp_fog.rgb;
         if radial_mix > 0.001 {
             let rad = compute_radial_fog(in.world_pos, t);
-            fog_amt = max(exp_fog, rad.x * radial_mix);
+            fog_amt = max(exp_fog.a, rad.x * radial_mix);
             billow = rad.y;
             rim_wisp = rad.z * radial_mix;
         } else {
-            fog_amt = exp_fog;
+            fog_amt = exp_fog.a;
             if los_on > 0.5 {
                 billow = value_noise(in.world_pos.xz * 0.34);
             }
@@ -660,19 +743,24 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> FragOut 
     let light_count = uniforms.counts.x;
     for (var i = 0u; i < light_count; i++) {
         let l = point_lights[i];
-        var contrib = eval_light_shaded(in.world_pos, geo_n, view_dir, l, albedo, roughness, metallic);
-        if dot(contrib, contrib) > 0.00001 {
+        let ev = eval_light_shaded(in.world_pos, geo_n, view_dir, l, albedo, roughness, metallic);
+        var contrib = ev.direct;
+        var bounce = ev.bounce;
+        if dot(contrib, contrib) > 0.00001 || dot(bounce, bounce) > 0.00001 {
             if l.shadow_kind == 1u {
-                contrib *= sample_point_shadow(in.world_pos, geo_n, l.pos_radius.xyz, l.shadow_slot, in.clip_pos.xy);
+                let sh = sample_point_shadow(in.world_pos, geo_n, l.pos_radius.xyz, l.shadow_slot, in.clip_pos.xy);
+                contrib *= sh;
+                bounce *= mix(0.18, 1.0, sh);
             } else if l.shadow_kind == 2u {
-                contrib *= sample_spot_shadow(in.world_pos, geo_n, l.pos_radius.xyz, l.shadow_slot);
+                let sh = sample_spot_shadow(in.world_pos, geo_n, l.pos_radius.xyz, l.shadow_slot);
+                contrib *= sh;
+                bounce *= sh;
             }
         }
-        direct_light += contrib;
+        direct_light += contrib + bounce;
     }
 
-    let rim = pow(1.0 - max(dot(geo_n, view_dir), 0.0), 3.6) * 0.18;
-    let rim_col = uniforms.rim_color.rgb * rim * amb_scale;
+    let rim_col = compute_fresnel_rim(geo_n, view_dir, 0.85);
 
     let emissive = select(
         vec3<f32>(0.0),
@@ -684,7 +772,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> FragOut 
     var lit = albedo * (hemi + dir_fill) + direct_light + rim_col;
 
     if fog_on > 0.5 {
-        lit = mix(lit, fog_col, fog_amt) + rim_sheen;
+        lit = mix(lit, fog_col, fog_amt) + haze_rgb + rim_sheen;
     }
     lit += emissive * (1.0 - fog_amt * 0.72);
 

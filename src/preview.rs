@@ -260,6 +260,7 @@ impl PreviewTarget {
         layouts: &Layouts,
         shadow: &ShadowResources,
         linear_sampler: &wgpu::Sampler,
+        nearest_sampler: &wgpu::Sampler,
         atlas: &mut FontAtlas,
         queue: &wgpu::Queue,
         texture_id: UiTextureId,
@@ -316,6 +317,8 @@ impl PreviewTarget {
                 ascii_params_buffer: &ascii_params_buffer,
                 post_uniform_buffer: &post_uniform_buffer,
                 linear_sampler,
+                nearest_sampler,
+                output_format: format,
             },
         );
 
@@ -420,6 +423,7 @@ impl PreviewTarget {
         queue: &wgpu::Queue,
         layouts: &Layouts,
         linear_sampler: &wgpu::Sampler,
+        nearest_sampler: &wgpu::Sampler,
         atlas: &mut FontAtlas,
         width: u32,
         height: u32,
@@ -448,6 +452,8 @@ impl PreviewTarget {
                 ascii_params_buffer: &self.ascii_params_buffer,
                 post_uniform_buffer: &self.post_uniform_buffer,
                 linear_sampler,
+                nearest_sampler,
+                output_format: format,
             },
         );
     }

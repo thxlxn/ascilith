@@ -106,28 +106,49 @@ impl CameraOverride {
     }
 }
 
-/// Unified per-map atmospheric fog, ambient lighting, directional shadow, HDR bloom,
-/// filmic color-grading, and subtle grit settings.
+/// Unified per-map atmospheric fog, procedural overcast sky, hemisphere ambient lighting,
+/// point-light bounce skirts, directional shadows, HDR bloom, filmic color-grading, grit,
+/// and optional retro internal render scaling.
 ///
 /// Apply to a frame with [`FrameParams::apply_atmosphere`] or [`FrameParams::with_atmosphere`].
 #[derive(Copy, Clone, Debug)]
 pub struct AtmosphereConfig {
-    /// Linear RGB color of the exponential-squared distance fog and matching dark sky/void clear color.
+    /// Linear RGB color of the exponential-squared distance + height fog and matching horizon band.
     pub fog_color: Vec3,
     /// Exponential-squared distance fog density (`1 - exp(-(d * density)^2)`). `0.0` disables exp2 fog.
     pub fog_density: f32,
     /// Camera-relative distance (meters) before exponential-squared fog begins accumulating.
     pub fog_start: f32,
+    /// Ground-hugging height fog accumulation weight (`0.0` disables height fog bias).
+    pub height_fog_density: f32,
+    /// World Y elevation where ground-hugging height fog is densest.
+    pub height_fog_base_y: f32,
+    /// Vertical exponential falloff rate above [`Self::height_fog_base_y`].
+    pub height_fog_falloff: f32,
+    /// Lightweight atmospheric haze/dust luminance cue inside active spotlight beams (`0.0` disables).
+    pub light_haze_strength: f32,
+    /// Darker bruised charcoal/slate zenith linear RGB color for the procedural overcast sky pass.
+    pub sky_zenith_color: Vec3,
     /// Global multiplier on hemisphere ambient light (`0.0` = pitch black unlit shadows).
     pub ambient_strength: f32,
-    /// Lower-hemisphere ambient bounce color (scaled by [`Self::ambient_strength`]).
-    pub ambient_ground: Vec3,
-    /// Upper-hemisphere ambient sky fill color (scaled by [`Self::ambient_strength`]).
-    pub ambient_sky: Vec3,
-    /// Primary directional key light vector (points from surface toward the light).
-    pub key_light_dir: Vec3,
-    /// Primary directional key light linear color (e.g. dim moody moonlight / overcast sky).
+    /// Lower-hemisphere ambient bounce linear RGB color (dark charcoal/rust, scaled by [`Self::ambient_strength`]).
+    pub ambient_ground_color: Vec3,
+    /// Upper-hemisphere ambient sky fill linear RGB color (dim cold grey-olive, scaled by [`Self::ambient_strength`]).
+    pub ambient_sky_color: Vec3,
+    /// Subtle grazing Fresnel silhouette rim lift tied to fog/sky color (`0.0` disables).
+    pub rim_strength: f32,
+    /// Wide-radius low-intensity indirect bounce skirt weight for omnidirectional point lights.
+    pub point_bounce_strength: f32,
+    /// Radius multiplier controlling how far the soft point-light bounce skirt washes nearby walls.
+    pub point_bounce_radius_scale: f32,
+    /// Base linear RGB tint of the primary directional key light (scaled by [`Self::sun_intensity`]).
     pub key_light_color: Vec3,
+    /// Scalar intensity multiplier applied to [`Self::key_light_color`].
+    pub sun_intensity: f32,
+    /// Elevation angle of the primary directional key light above the horizon in degrees (`5..=89`).
+    pub sun_pitch_deg: f32,
+    /// Horizontal azimuth angle of the primary directional key light in degrees (`-180..=180`).
+    pub sun_yaw_deg: f32,
     /// Enables real-time directional shadow mapping (`2048x2048 Depth32Float`) for the primary key light.
     pub dir_shadows_enabled: bool,
     /// Half-extent (meters around focus) of the orthographic directional shadow volume.
@@ -140,50 +161,88 @@ pub struct AtmosphereConfig {
     pub bloom_intensity: f32,
     /// Pre-tonemap exposure multiplier.
     pub exposure: f32,
-    /// Subtle black-level crush applied in perceptual space after ACES tonemapping (`0.0..=0.08`).
+    /// Subtle black-level crush applied in perceptual space after ACES tonemapping (`0.0..=0.12`).
     pub black_crush: f32,
     /// Filmic contrast lift around mid-grey (`1.0` = neutral).
     pub contrast: f32,
+    /// Post-tonemap color saturation multiplier (`1.0` = neutral).
+    pub saturation: f32,
     /// Midtone desaturation strength (`0.0..=1.0`) that cools neutral surfaces while preserving
     /// vivid high-chroma colored lights (red/green/orange/cyan).
     pub midtone_desaturation: f32,
     /// Subtle animated film grain amplitude (`0.0` disables grain).
-    pub grain: f32,
+    pub grain_strength: f32,
     /// Soft radial edge vignette darkening strength (`0.0` disables vignette).
-    pub vignette: f32,
-    /// Enables light 4x4 ordered Bayer dithering before 8-bit swapchain output to eliminate dark fog banding.
-    pub bayer_dither: bool,
+    pub vignette_strength: f32,
+    /// Ordered 4x4 Bayer dithering strength before 8-bit swapchain output (`0.0` disables, `~0.85` smooth deband).
+    pub dither_strength: f32,
+    /// Retro internal 3D + HDR post render scale (`0.5..=1.0`), upscaled with `FilterMode::Nearest`
+    /// prior to full-resolution 2D HUD and UI rendering.
+    pub render_scale: f32,
+}
+
+impl AtmosphereConfig {
+    /// Computes the normalized directional key-light vector pointing from the scene toward the light,
+    /// derived from [`Self::sun_pitch_deg`] and [`Self::sun_yaw_deg`].
+    pub fn sun_direction(&self) -> Vec3 {
+        let pitch = self.sun_pitch_deg.clamp(5.0, 89.0).to_radians();
+        let yaw = self.sun_yaw_deg.to_radians();
+        let cos_p = pitch.cos();
+        Vec3::new(yaw.sin() * cos_p, pitch.sin(), yaw.cos() * cos_p).normalize()
+    }
+
+    /// Computes the effective linear RGB directional key-light radiance (`key_light_color * sun_intensity`).
+    pub fn effective_key_light_color(&self) -> Vec3 {
+        self.key_light_color * self.sun_intensity.max(0.0)
+    }
 }
 
 impl Default for AtmosphereConfig {
     fn default() -> Self {
         Self {
-            // Dark murky grey-olive industrial haze matching dark overcast sky clear color
-            fog_color: Vec3::new(0.017, 0.020, 0.016),
-            fog_density: 0.024,
-            fog_start: 7.0,
-            // Deep industrial shadow floor so unlit corners sink into darkness
-            ambient_strength: 0.28,
-            ambient_ground: Vec3::new(0.012, 0.014, 0.011),
-            ambient_sky: Vec3::new(0.036, 0.042, 0.038),
-            // Dim moody overcast/moonlight key casting real-time shadows
-            key_light_dir: Vec3::new(-0.38, 0.82, 0.42),
-            key_light_color: Vec3::new(0.046, 0.052, 0.048),
+            // Murky desaturated grey-olive industrial haze (~#212722 / #1E221F post-ACES)
+            fog_color: Vec3::new(0.030, 0.036, 0.031),
+            fog_density: 0.034,
+            fog_start: 4.5,
+            // Ground-hugging corridor/courtyard mist lifting gently overhead
+            height_fog_density: 0.38,
+            height_fog_base_y: 0.0,
+            height_fog_falloff: 0.18,
+            // Subtle dusty haze scatter inside spotlight/flashlight beams
+            light_haze_strength: 0.20,
+            // Darker bruised charcoal-slate zenith blending seamlessly from fog_color horizon
+            sky_zenith_color: Vec3::new(0.008, 0.011, 0.013),
+            // Hemisphere "fake GI": dark charcoal/rust ground bounce to dim cold grey-olive sky
+            ambient_strength: 0.85,
+            ambient_ground_color: Vec3::new(0.068, 0.054, 0.048),
+            ambient_sky_color: Vec3::new(0.135, 0.155, 0.140),
+            // Subtle grazing Fresnel silhouette rim tied to fog/sky color
+            rim_strength: 0.10,
+            // Wide low-intensity soft bounce skirt around colored point lights & muzzle flashes
+            point_bounce_strength: 0.18,
+            point_bounce_radius_scale: 2.4,
+            // Dim moody cold overcast directional key light casting real-time shadows
+            key_light_color: Vec3::new(0.84, 0.90, 0.86),
+            sun_intensity: 0.28,
+            sun_pitch_deg: 52.0,
+            sun_yaw_deg: -42.0,
             dir_shadows_enabled: true,
-            dir_shadow_extent: 30.0,
-            // Soft HDR bloom on fluorescent fixtures, beacons, muzzle flashes, tracers
-            bloom_threshold: 0.68,
-            bloom_knee: 0.34,
-            bloom_intensity: 0.70,
-            // ACES filmic grading: crushed blacks, lifted contrast, cold desaturated midtones
-            exposure: 1.06,
-            black_crush: 0.022,
-            contrast: 1.14,
-            midtone_desaturation: 0.42,
-            // Subtle grit finish
-            grain: 0.022,
-            vignette: 0.38,
-            bayer_dither: true,
+            dir_shadow_extent: 32.0,
+            // Soft HDR bloom on fixtures, beacons, muzzle flashes, tracers
+            bloom_threshold: 0.78,
+            bloom_knee: 0.36,
+            bloom_intensity: 0.58,
+            // ACES filmic grading tuned to keep shadow form & murky fog readable
+            exposure: 1.12,
+            black_crush: 0.008,
+            contrast: 1.08,
+            saturation: 0.94,
+            midtone_desaturation: 0.28,
+            // Subtle grit finish + retro internal render scale
+            grain_strength: 0.020,
+            vignette_strength: 0.30,
+            dither_strength: 0.85,
+            render_scale: 0.80,
         }
     }
 }
@@ -193,7 +252,7 @@ impl Default for AtmosphereConfig {
 pub struct EnvironmentConfig {
     /// Linear clear color behind scene geometry.
     pub clear_color: Vec3,
-    /// Base neutral fog color (used by legacy radial fog and as matching sky color for exp2 fog).
+    /// Base neutral fog color (used by legacy radial fog and as matching horizon color for exp2 fog).
     pub fog_base_color: Vec3,
     /// Subtle rim sheen color along legacy radial fog transitions.
     pub fog_rim_color: Vec3,
@@ -205,13 +264,25 @@ pub struct EnvironmentConfig {
     pub fog_density: f32,
     /// Camera-relative start distance (meters) for exponential-squared distance fog.
     pub fog_start: f32,
+    /// Ground-hugging height fog accumulation weight (`0.0` disables height fog bias).
+    pub height_fog_density: f32,
+    /// World Y elevation where ground-hugging height fog is densest.
+    pub height_fog_base_y: f32,
+    /// Vertical exponential falloff rate above [`Self::height_fog_base_y`].
+    pub height_fog_falloff: f32,
+    /// Lightweight atmospheric haze/dust luminance cue inside active spotlight beams (`0.0` disables).
+    pub light_haze_strength: f32,
+    /// Darker overcast zenith linear RGB color for the procedural sky/horizon gradient pass.
+    pub sky_zenith_color: Vec3,
+    /// Enables the depth-tested procedural overcast sky/horizon backdrop pass (`false` keeps solid `clear_color`).
+    pub sky_gradient_enabled: bool,
     /// Blend weight (`0.0..=1.0`) for legacy radial player-anchored Fog-of-War (`0.0` = pure exp2 distance fog).
     pub radial_fog_mix: f32,
-    /// World Y height where vertical fog thinning begins.
+    /// World Y height where legacy radial vertical fog thinning begins.
     pub fog_height_start: f32,
-    /// World Y height where vertical fog thinning reaches maximum fade.
+    /// World Y height where legacy radial vertical fog thinning reaches maximum fade.
     pub fog_height_end: f32,
-    /// Fraction of fog removed above [`Self::fog_height_end`].
+    /// Fraction of legacy radial fog removed above [`Self::fog_height_end`].
     pub fog_height_fade: f32,
     /// Global multiplier applied to [`Self::ambient_ground`] and [`Self::ambient_sky`].
     pub ambient_strength: f32,
@@ -227,8 +298,14 @@ pub struct EnvironmentConfig {
     pub dir_shadows_enabled: bool,
     /// Orthographic half-extent (meters around focus) for the directional shadow frustum.
     pub dir_shadow_extent: f32,
-    /// Fresnel silhouette rim light linear color.
+    /// Subtle grazing Fresnel silhouette rim lift strength tied to fog/sky color.
+    pub rim_strength: f32,
+    /// Legacy Fresnel silhouette rim light linear color override (used when `radial_fog_mix > 0`).
     pub rim_color: Vec3,
+    /// Wide-radius low-intensity indirect bounce skirt weight for point lights.
+    pub point_bounce_strength: f32,
+    /// Radius multiplier for the wide-radius soft point-light bounce skirt.
+    pub point_bounce_radius_scale: f32,
     /// Enables the 2D line-of-sight occlusion mask.
     pub los_enabled: bool,
 }
@@ -239,23 +316,32 @@ impl Default for EnvironmentConfig {
         Self {
             clear_color: atm.fog_color,
             fog_base_color: atm.fog_color,
-            fog_rim_color: Vec3::new(0.018, 0.021, 0.018),
+            fog_rim_color: Vec3::new(0.022, 0.026, 0.022),
             fog_near: 4.4,
             fog_far: 11.2,
             fog_density: atm.fog_density,
             fog_start: atm.fog_start,
+            height_fog_density: atm.height_fog_density,
+            height_fog_base_y: atm.height_fog_base_y,
+            height_fog_falloff: atm.height_fog_falloff,
+            light_haze_strength: atm.light_haze_strength,
+            sky_zenith_color: atm.sky_zenith_color,
+            sky_gradient_enabled: true,
             radial_fog_mix: 0.0,
             fog_height_start: 6.0,
             fog_height_end: 36.0,
             fog_height_fade: 0.14,
             ambient_strength: atm.ambient_strength,
-            ambient_ground: atm.ambient_ground,
-            ambient_sky: atm.ambient_sky,
-            key_dir: atm.key_light_dir,
-            key_color: atm.key_light_color,
+            ambient_ground: atm.ambient_ground_color,
+            ambient_sky: atm.ambient_sky_color,
+            key_dir: atm.sun_direction(),
+            key_color: atm.effective_key_light_color(),
             dir_shadows_enabled: atm.dir_shadows_enabled,
             dir_shadow_extent: atm.dir_shadow_extent,
-            rim_color: Vec3::new(0.020, 0.024, 0.022),
+            rim_strength: atm.rim_strength,
+            rim_color: Vec3::new(0.028, 0.033, 0.030),
+            point_bounce_strength: atm.point_bounce_strength,
+            point_bounce_radius_scale: atm.point_bounce_radius_scale,
             los_enabled: false,
         }
     }
@@ -276,7 +362,7 @@ pub struct PostFxConfig {
     pub vignette_strength: f32,
     /// Post-tonemap saturation multiplier.
     pub saturation: f32,
-    /// Subtle black-level crush applied in perceptual space (`0.0..=0.08`).
+    /// Subtle black-level crush applied in perceptual space (`0.0..=0.12`).
     pub black_crush: f32,
     /// Filmic contrast lift around mid-grey (`1.0` = neutral).
     pub contrast: f32,
@@ -284,8 +370,10 @@ pub struct PostFxConfig {
     pub midtone_desaturation: f32,
     /// Subtle animated film grain amplitude (`0.0` disables grain).
     pub grain: f32,
-    /// Enables light 4x4 ordered Bayer dithering before 8-bit swapchain output.
+    /// Enables 4x4 ordered Bayer dithering before 8-bit swapchain output.
     pub bayer_dither: bool,
+    /// Ordered 4x4 Bayer dithering strength multiplier (`0.0` disables, `~0.85` smooth deband).
+    pub dither_strength: f32,
     /// Subtle RGB multiplier applied to low-luminance shadows when fog is enabled.
     pub cool_shadow_tint: Vec3,
     /// Luminance-ramped tinted cell background fill strength in Hybrid ASCII mode (`0.0` = black cutouts).
@@ -302,13 +390,14 @@ impl Default for PostFxConfig {
             bloom_threshold: atm.bloom_threshold,
             bloom_knee: atm.bloom_knee,
             bloom_gain: atm.bloom_intensity,
-            vignette_strength: atm.vignette,
-            saturation: 1.04,
+            vignette_strength: atm.vignette_strength,
+            saturation: atm.saturation,
             black_crush: atm.black_crush,
             contrast: atm.contrast,
             midtone_desaturation: atm.midtone_desaturation,
-            grain: atm.grain,
-            bayer_dither: atm.bayer_dither,
+            grain: atm.grain_strength,
+            bayer_dither: atm.dither_strength > 0.001,
+            dither_strength: atm.dither_strength,
             cool_shadow_tint: Vec3::new(0.95, 0.99, 0.96),
             cell_bg_fill: DEFAULT_CELL_BG_FILL,
             glyph_contrast: DEFAULT_GLYPH_CONTRAST,
@@ -374,6 +463,10 @@ pub struct FrameParams {
     pub cutaway: CutawayConfig,
     /// Per-group cutaway opacities indexed by group ID (`0` is locked to `1.0`).
     pub group_opacity: [f32; MAX_CUTAWAY_GROUPS],
+    /// Internal 3D + HDR post render scale (`0.5..=1.0`, `1.0` = native viewport resolution).
+    /// When `< 1.0`, the 3D scene and HDR post-processing render at scaled dimensions and
+    /// upscale cleanly via `FilterMode::Nearest` before native-resolution 2D UI overlays.
+    pub render_scale: f32,
 }
 
 impl FrameParams {
@@ -393,20 +486,31 @@ impl FrameParams {
                 ..CutawayConfig::default()
             },
             group_opacity: [1.0; MAX_CUTAWAY_GROUPS],
+            render_scale: 1.0,
         }
     }
 
-    /// Applies an [`AtmosphereConfig`] preset onto this frame's environment and post-processing settings.
+    /// Applies an [`AtmosphereConfig`] preset onto this frame's environment, post-processing,
+    /// and internal render-scale settings.
     pub fn apply_atmosphere(&mut self, atm: &AtmosphereConfig) {
         self.environment.clear_color = atm.fog_color;
         self.environment.fog_base_color = atm.fog_color;
         self.environment.fog_density = atm.fog_density.max(0.0);
         self.environment.fog_start = atm.fog_start.max(0.0);
+        self.environment.height_fog_density = atm.height_fog_density.max(0.0);
+        self.environment.height_fog_base_y = atm.height_fog_base_y;
+        self.environment.height_fog_falloff = atm.height_fog_falloff.max(0.001);
+        self.environment.light_haze_strength = atm.light_haze_strength.clamp(0.0, 2.0);
+        self.environment.sky_zenith_color = atm.sky_zenith_color;
+        self.environment.sky_gradient_enabled = true;
         self.environment.ambient_strength = atm.ambient_strength.max(0.0);
-        self.environment.ambient_ground = atm.ambient_ground;
-        self.environment.ambient_sky = atm.ambient_sky;
-        self.environment.key_dir = atm.key_light_dir;
-        self.environment.key_color = atm.key_light_color;
+        self.environment.ambient_ground = atm.ambient_ground_color;
+        self.environment.ambient_sky = atm.ambient_sky_color;
+        self.environment.rim_strength = atm.rim_strength.clamp(0.0, 2.0);
+        self.environment.point_bounce_strength = atm.point_bounce_strength.clamp(0.0, 2.0);
+        self.environment.point_bounce_radius_scale = atm.point_bounce_radius_scale.clamp(1.0, 5.0);
+        self.environment.key_dir = atm.sun_direction();
+        self.environment.key_color = atm.effective_key_light_color();
         self.environment.dir_shadows_enabled = atm.dir_shadows_enabled;
         self.environment.dir_shadow_extent = atm.dir_shadow_extent.max(4.0);
 
@@ -416,10 +520,18 @@ impl FrameParams {
         self.post_fx.exposure = atm.exposure.max(0.01);
         self.post_fx.black_crush = atm.black_crush.clamp(0.0, 0.12);
         self.post_fx.contrast = atm.contrast.clamp(0.5, 2.0);
+        self.post_fx.saturation = atm.saturation.clamp(0.0, 2.5);
         self.post_fx.midtone_desaturation = atm.midtone_desaturation.clamp(0.0, 1.0);
-        self.post_fx.grain = atm.grain.clamp(0.0, 0.25);
-        self.post_fx.vignette_strength = atm.vignette.clamp(0.0, 1.2);
-        self.post_fx.bayer_dither = atm.bayer_dither;
+        self.post_fx.grain = atm.grain_strength.clamp(0.0, 0.25);
+        self.post_fx.vignette_strength = atm.vignette_strength.clamp(0.0, 1.2);
+        self.post_fx.dither_strength = atm.dither_strength.clamp(0.0, 4.0);
+        self.post_fx.bayer_dither = atm.dither_strength > 0.001;
+
+        self.render_scale = if atm.render_scale.is_finite() {
+            atm.render_scale.clamp(0.5, 1.0)
+        } else {
+            1.0
+        };
     }
 
     /// Builder variant of [`Self::apply_atmosphere`].
@@ -482,29 +594,33 @@ pub(crate) struct SceneFrameData {
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub(crate) struct SceneUniforms {
     pub view_proj: [[f32; 4]; 4],            // offset 0
-    pub spot_shadow_vp: [[[f32; 4]; 4]; 2],  // offset 64
-    pub dir_shadow_vp: [[f32; 4]; 4],        // offset 192
-    pub dir_shadow_params: [f32; 4],         // offset 256: x = enabled (0/1), y = 1/DIR_SHADOW_SIZE, z = shadow_min, w = 0.0
-    pub exp_fog_color: [f32; 4],             // offset 272: rgb = exp2 fog color, w = ambient_strength
-    pub exp_fog_params: [f32; 4],            // offset 288: x = density, y = start_dist, z = radial_fog_mix, w = 0.0
-    pub cam_pos: [f32; 4],                   // offset 304: xyz = camera eye, w = elapsed time
-    pub fog_motion: [f32; 4],                // offset 320: xy = lagging wake (xz), zw = player pos (xz)
-    pub env_params: [f32; 4],                // offset 336: x = fog_enabled, y = los_enabled, z = shadow_near, w = shadow_far
-    pub counts: [u32; 4],                    // offset 352: x = light_count, y = shadow_box_count, z = interior_volume_count, w = 0
-    pub fog_base_near: [f32; 4],             // offset 368: rgb = fog_base_color, w = fog_near
-    pub fog_rim_far: [f32; 4],               // offset 384: rgb = fog_rim_color, w = fog_far
-    pub fog_height: [f32; 4],                // offset 400: x = start_y, y = end_y, z = top_density (1.0 - fade)
-    pub ambient_ground: [f32; 4],            // offset 416: rgb = hemisphere ground ambient
-    pub ambient_sky: [f32; 4],               // offset 432: rgb = hemisphere sky ambient
-    pub key_dir: [f32; 4],                   // offset 448: xyz = normalized directional key fill dir
-    pub key_color: [f32; 4],                 // offset 464: rgb = directional key fill color
-    pub rim_color: [f32; 4],                 // offset 480: rgb = fresnel rim color
-    pub los_origin_range: [f32; 4],          // offset 496: xyz = origin, w = max_range
-    pub los_aim_cone: [f32; 4],              // offset 512: xy = aim_dir_xz, z = cone_inner_cos, w = cone_outer_cos
-    pub los_params: [f32; 4],                // offset 528: x = peripheral_radius, yzw = 0.0
-    pub cutaway_target: [f32; 4],            // offset 544: xyz = target_pos, w = capsule_radius
-    pub cutaway_params: [f32; 4],            // offset 560: x = enabled (0/1), y = min_opacity, zw = 0.0
-    pub group_opacity: [[f32; 4]; 8],        // offset 576: 32 cutaway group opacity weights packed into 8 vec4s
+    pub inv_view_proj: [[f32; 4]; 4],        // offset 64
+    pub spot_shadow_vp: [[[f32; 4]; 4]; 2],  // offset 128
+    pub dir_shadow_vp: [[f32; 4]; 4],        // offset 256
+    pub dir_shadow_params: [f32; 4],         // offset 320: x = enabled (0/1), y = 1/DIR_SHADOW_SIZE, z = shadow_min, w = 0.0
+    pub exp_fog_color: [f32; 4],             // offset 336: rgb = exp2 fog color, w = ambient_strength
+    pub exp_fog_params: [f32; 4],            // offset 352: x = density, y = start_dist, z = radial_fog_mix, w = light_haze_strength
+    pub height_fog_params: [f32; 4],         // offset 368: x = height_fog_density, y = height_fog_base_y, z = height_fog_falloff, w = sky_gradient_enabled
+    pub sky_zenith_bounce: [f32; 4],         // offset 384: rgb = sky_zenith_color, w = point_bounce_strength
+    pub bounce_rim_params: [f32; 4],         // offset 400: x = point_bounce_radius_scale, y = rim_strength, zw = 0.0
+    pub cam_pos: [f32; 4],                   // offset 416: xyz = camera eye, w = elapsed time
+    pub fog_motion: [f32; 4],                // offset 432: xy = lagging wake (xz), zw = player pos (xz)
+    pub env_params: [f32; 4],                // offset 448: x = fog_enabled, y = los_enabled, z = shadow_near, w = shadow_far
+    pub counts: [u32; 4],                    // offset 464: x = light_count, y = shadow_box_count, z = interior_volume_count, w = 0
+    pub fog_base_near: [f32; 4],             // offset 480: rgb = fog_base_color, w = fog_near
+    pub fog_rim_far: [f32; 4],               // offset 496: rgb = fog_rim_color, w = fog_far
+    pub fog_height: [f32; 4],                // offset 512: x = start_y, y = end_y, z = top_density (1.0 - fade)
+    pub ambient_ground: [f32; 4],            // offset 528: rgb = hemisphere ground ambient
+    pub ambient_sky: [f32; 4],               // offset 544: rgb = hemisphere sky ambient
+    pub key_dir: [f32; 4],                   // offset 560: xyz = normalized directional key fill dir
+    pub key_color: [f32; 4],                 // offset 576: rgb = directional key fill color
+    pub rim_color: [f32; 4],                 // offset 592: rgb = legacy fresnel rim color override
+    pub los_origin_range: [f32; 4],          // offset 608: xyz = origin, w = max_range
+    pub los_aim_cone: [f32; 4],              // offset 624: xy = aim_dir_xz, z = cone_inner_cos, w = cone_outer_cos
+    pub los_params: [f32; 4],                // offset 640: x = peripheral_radius, yzw = 0.0
+    pub cutaway_target: [f32; 4],            // offset 656: xyz = target_pos, w = capsule_radius
+    pub cutaway_params: [f32; 4],            // offset 672: x = enabled (0/1), y = min_opacity, zw = 0.0
+    pub group_opacity: [[f32; 4]; 8],        // offset 688: 32 cutaway group opacity weights packed into 8 vec4s
 }
 
 impl SceneUniforms {
@@ -539,6 +655,11 @@ impl SceneUniforms {
     fn from_parts(frame: &FrameParams, env: &EnvironmentConfig, data: &SceneFrameData) -> Self {
         let key_dir = env.key_dir.try_normalize().unwrap_or(Vec3::Y);
         let top_density = (1.0 - env.fog_height_fade).clamp(0.0, 1.0);
+        let inv_vp = if data.view_proj.determinant().abs() > 1e-8 {
+            data.view_proj.inverse()
+        } else {
+            Mat4::IDENTITY
+        };
         let mut group_opacity = [[1.0; 4]; 8];
         for (chunk_idx, dst) in group_opacity.iter_mut().enumerate() {
             for (lane, slot) in dst.iter_mut().enumerate() {
@@ -552,6 +673,7 @@ impl SceneUniforms {
         }
         Self {
             view_proj: data.view_proj.to_cols_array_2d(),
+            inv_view_proj: inv_vp.to_cols_array_2d(),
             spot_shadow_vp: data.spot_shadow_vp,
             dir_shadow_vp: data.dir_shadow_vp,
             dir_shadow_params: [
@@ -570,6 +692,24 @@ impl SceneUniforms {
                 env.fog_density.max(0.0),
                 env.fog_start.max(0.0),
                 env.radial_fog_mix.clamp(0.0, 1.0),
+                env.light_haze_strength.clamp(0.0, 2.0),
+            ],
+            height_fog_params: [
+                env.height_fog_density.max(0.0),
+                env.height_fog_base_y,
+                env.height_fog_falloff.max(0.001),
+                if env.sky_gradient_enabled { 1.0 } else { 0.0 },
+            ],
+            sky_zenith_bounce: [
+                env.sky_zenith_color.x,
+                env.sky_zenith_color.y,
+                env.sky_zenith_color.z,
+                env.point_bounce_strength.clamp(0.0, 2.0),
+            ],
+            bounce_rim_params: [
+                env.point_bounce_radius_scale.clamp(1.0, 5.0),
+                env.rim_strength.clamp(0.0, 2.0),
+                0.0,
                 0.0,
             ],
             cam_pos: [data.eye.x, data.eye.y, data.eye.z, frame.elapsed],
@@ -631,7 +771,7 @@ pub(crate) struct PostUniforms {
     pub grade_params: [f32; 4],   // x = vignette_strength, y = saturation, z = black_crush, w = contrast
     pub shadow_tint: [f32; 4],    // rgb = cool_shadow_tint, w = midtone_desaturation
     pub status: [f32; 4],         // x = contrast_spike, y = tunnel_vision, z = blur_strength, w = elapsed_time
-    pub grit_params: [f32; 4],    // x = grain, y = bayer_dither (0/1), z = target_is_srgb (0/1), w = 0.0
+    pub grit_params: [f32; 4],    // x = grain, y = dither_strength (0 = off), z = target_is_srgb (0/1), w = 0.0
     pub mode_flags: [u32; 4],     // x = mode, y = flags, z = ascii_bypass (0/1), w = 0
 }
 
@@ -646,6 +786,11 @@ impl PostUniforms {
         target_is_srgb: bool,
         ascii_bypass: bool,
     ) -> Self {
+        let eff_dither = if post.bayer_dither {
+            post.dither_strength.clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
         Self {
             bloom_exposure: [
                 post.bloom_threshold,
@@ -673,7 +818,7 @@ impl PostUniforms {
             ],
             grit_params: [
                 post.grain,
-                if post.bayer_dither { 1.0 } else { 0.0 },
+                eff_dither,
                 if target_is_srgb { 1.0 } else { 0.0 },
                 0.0,
             ],
@@ -689,7 +834,7 @@ mod tests {
 
     #[test]
     fn uniform_sizes_are_16_byte_aligned() {
-        assert_eq!(size_of::<SceneUniforms>(), 704);
+        assert_eq!(size_of::<SceneUniforms>(), 816);
         assert_eq!(size_of::<SceneUniforms>() % 16, 0);
         assert_eq!(size_of::<InteriorVolumeGpu>(), 32);
         assert_eq!(size_of::<InteriorVolumeGpu>() % 16, 0);
@@ -702,26 +847,44 @@ mod tests {
     #[test]
     fn atmosphere_config_applies_cleanly_to_frame_params() {
         let atm = AtmosphereConfig {
-            fog_color: Vec3::new(0.02, 0.024, 0.018),
-            fog_density: 0.03,
+            fog_color: Vec3::new(0.032, 0.038, 0.033),
+            fog_density: 0.036,
             fog_start: 5.5,
-            ambient_strength: 0.18,
+            height_fog_density: 0.42,
+            height_fog_base_y: 0.5,
+            height_fog_falloff: 0.22,
+            ambient_strength: 0.72,
+            rim_strength: 0.11,
+            point_bounce_strength: 0.24,
+            point_bounce_radius_scale: 2.6,
             bloom_intensity: 0.85,
             exposure: 1.15,
-            grain: 0.03,
-            vignette: 0.42,
+            saturation: 0.90,
+            grain_strength: 0.03,
+            vignette_strength: 0.42,
+            dither_strength: 1.25,
+            render_scale: 0.70,
             ..AtmosphereConfig::default()
         };
         let frame = FrameParams::new(OrbitCamera::new(Vec3::ZERO), Vec3::ZERO, Vec2::ZERO, 1.0)
             .with_atmosphere(&atm);
         assert_eq!(frame.environment.clear_color, atm.fog_color);
-        assert_eq!(frame.environment.fog_density, 0.03);
+        assert_eq!(frame.environment.fog_density, 0.036);
         assert_eq!(frame.environment.fog_start, 5.5);
-        assert_eq!(frame.environment.ambient_strength, 0.18);
+        assert_eq!(frame.environment.height_fog_density, 0.42);
+        assert_eq!(frame.environment.height_fog_base_y, 0.5);
+        assert_eq!(frame.environment.height_fog_falloff, 0.22);
+        assert_eq!(frame.environment.ambient_strength, 0.72);
+        assert_eq!(frame.environment.rim_strength, 0.11);
+        assert_eq!(frame.environment.point_bounce_strength, 0.24);
+        assert_eq!(frame.environment.point_bounce_radius_scale, 2.6);
         assert_eq!(frame.post_fx.bloom_gain, 0.85);
         assert_eq!(frame.post_fx.exposure, 1.15);
+        assert_eq!(frame.post_fx.saturation, 0.90);
         assert_eq!(frame.post_fx.grain, 0.03);
         assert_eq!(frame.post_fx.vignette_strength, 0.42);
+        assert_eq!(frame.post_fx.dither_strength, 1.25);
+        assert_eq!(frame.render_scale, 0.70);
     }
 
     #[test]

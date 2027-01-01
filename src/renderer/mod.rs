@@ -37,8 +37,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use targets::{
     create_scene_bind_group, create_skinned_instance_bind_group, create_vfx_bind_group,
-    is_srgb_format, FrameTargets, Layouts, ShadowResources, TargetBuffers, MAX_SHADOW_POINT_LIGHTS,
-    MAX_SHADOW_SPOT_LIGHTS, SHADOW_FAR, SHADOW_NEAR,
+    is_srgb_format, scaled_target_dims, FrameTargets, Layouts, ShadowResources, TargetBuffers,
+    MAX_SHADOW_POINT_LIGHTS, MAX_SHADOW_SPOT_LIGHTS, SHADOW_FAR, SHADOW_NEAR,
 };
 use wgpu::util::DeviceExt;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -321,7 +321,9 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     layouts: Layouts,
     linear_sampler: wgpu::Sampler,
+    nearest_sampler: wgpu::Sampler,
     repeat_sampler: wgpu::Sampler,
+    render_scale: f32,
     atlas: FontAtlas,
     ascii_auto_scale: bool,
     ascii_manual_scale: f32,
@@ -432,6 +434,16 @@ impl Renderer {
             ..Default::default()
         });
 
+        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nearest_clamp_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
         // Enforce point-sampled (nearest-neighbor) filtering for all world, prop, character, and
         // weapon albedo/emissive textures so low-res PSX texels stay razor-sharp and chunky.
         let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -497,6 +509,8 @@ impl Renderer {
                 ascii_params_buffer: &ascii_params_buffer,
                 post_uniform_buffer: &post_uniform_buffer,
                 linear_sampler: &linear_sampler,
+                nearest_sampler: &nearest_sampler,
+                output_format: config.format,
             },
         );
 
@@ -630,7 +644,9 @@ impl Renderer {
             config,
             layouts,
             linear_sampler,
+            nearest_sampler,
             repeat_sampler,
+            render_scale: 1.0,
             atlas,
             ascii_auto_scale: true,
             ascii_manual_scale: initial_scale,
@@ -757,6 +773,48 @@ impl Renderer {
         (self.config.width, self.config.height)
     }
 
+    /// Current internal 3D/post render target dimensions `(width, height)` after `render_scale`.
+    pub fn internal_render_size(&self) -> (u32, u32) {
+        (self.targets.width, self.targets.height)
+    }
+
+    fn rebuild_frame_targets(&mut self, target_w: u32, target_h: u32, prewarm_ascii: bool) {
+        if self.ascii_auto_scale {
+            if prewarm_ascii {
+                self.atlas.prewarm_zoom_range(
+                    &self.device,
+                    &self.queue,
+                    target_w,
+                    target_h,
+                    self.window.scale_factor(),
+                );
+            }
+            let scale = FontAtlas::compute_auto_scale_for_zoom(
+                target_w,
+                target_h,
+                self.window.scale_factor(),
+                self.ascii_last_zoom,
+            );
+            self.apply_ascii_scale(scale);
+        }
+        self.targets = FrameTargets::new(
+            &self.device,
+            &self.layouts,
+            target_w,
+            target_h,
+            &TargetBuffers {
+                atlas_view: &self.atlas.view,
+                cell_dims: self.ascii_cell_size(),
+                cached_atlas_views: self.atlas.cached_views(),
+                ascii_params_buffer: &self.ascii_params_buffer,
+                post_uniform_buffer: &self.post_uniform_buffer,
+                linear_sampler: &self.linear_sampler,
+                nearest_sampler: &self.nearest_sampler,
+                output_format: self.config.format,
+            },
+        );
+    }
+
     /// Configures an optional filesystem directory for live WGSL shader hot-reloading (`F5`).
     pub fn set_shader_dir(&mut self, dir: Option<PathBuf>) {
         self.shader_dir = dir;
@@ -817,16 +875,18 @@ impl Renderer {
         if !self.ascii_auto_scale {
             return;
         }
+        let target_w = self.targets.width.max(1);
+        let target_h = self.targets.height.max(1);
         self.atlas.prewarm_zoom_range(
             &self.device,
             &self.queue,
-            self.config.width,
-            self.config.height,
+            target_w,
+            target_h,
             self.window.scale_factor(),
         );
         let scale = FontAtlas::compute_auto_scale_for_zoom(
-            self.config.width,
-            self.config.height,
+            target_w,
+            target_h,
             self.window.scale_factor(),
             self.ascii_last_zoom,
         );
@@ -1013,6 +1073,7 @@ impl Renderer {
             &self.layouts,
             &self.shadow,
             &self.linear_sampler,
+            &self.nearest_sampler,
             &mut self.atlas,
             &self.queue,
             id,
@@ -1048,6 +1109,7 @@ impl Renderer {
             &self.queue,
             &self.layouts,
             &self.linear_sampler,
+            &self.nearest_sampler,
             &mut self.atlas,
             w,
             h,
@@ -1153,7 +1215,12 @@ impl Renderer {
         frame_params.environment.clear_color = cam.clear_color;
         frame_params.environment.los_enabled = false;
         frame_params.environment.dir_shadows_enabled = false;
+        frame_params.environment.sky_gradient_enabled = false;
         frame_params.environment.fog_density = 0.0;
+        frame_params.environment.height_fog_density = 0.0;
+        frame_params.environment.light_haze_strength = 0.0;
+        frame_params.environment.point_bounce_strength = 0.0;
+        frame_params.environment.rim_strength = 0.14;
         frame_params.environment.ambient_strength = 1.0;
         frame_params.environment.ambient_ground = Vec3::new(0.08, 0.095, 0.11);
         frame_params.environment.ambient_sky = Vec3::new(0.22, 0.25, 0.29);
@@ -1450,6 +1517,7 @@ impl Renderer {
                 pipelines: &self.pipelines,
                 scene_bind_group: &preview.scene_bind_group,
                 clear_color: cam.clear_color,
+                draw_sky: false,
                 static_draws,
                 static_draw_buffer: &preview.static_draw_buffer,
                 static_scene_indices: &self.static_scene_indices_scratch,
@@ -1468,6 +1536,7 @@ impl Renderer {
             &self.pipelines,
             &preview.output_view,
             apply_ascii,
+            false,
         );
 
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -1478,36 +1547,9 @@ impl Renderer {
             self.config.width = new_size.width;
             self.config.height = new_size.height;
             self.surface.configure(&self.device, &self.config);
-            if self.ascii_auto_scale {
-                self.atlas.prewarm_zoom_range(
-                    &self.device,
-                    &self.queue,
-                    new_size.width,
-                    new_size.height,
-                    self.window.scale_factor(),
-                );
-                let scale = FontAtlas::compute_auto_scale_for_zoom(
-                    new_size.width,
-                    new_size.height,
-                    self.window.scale_factor(),
-                    self.ascii_last_zoom,
-                );
-                self.apply_ascii_scale(scale);
-            }
-            self.targets = FrameTargets::new(
-                &self.device,
-                &self.layouts,
-                new_size.width,
-                new_size.height,
-                &TargetBuffers {
-                    atlas_view: &self.atlas.view,
-                    cell_dims: self.ascii_cell_size(),
-                    cached_atlas_views: self.atlas.cached_views(),
-                    ascii_params_buffer: &self.ascii_params_buffer,
-                    post_uniform_buffer: &self.post_uniform_buffer,
-                    linear_sampler: &self.linear_sampler,
-                },
-            );
+            let (target_w, target_h) =
+                scaled_target_dims(new_size.width, new_size.height, self.render_scale);
+            self.rebuild_frame_targets(target_w, target_h, true);
             self.window.request_redraw();
         }
     }
@@ -1720,6 +1762,19 @@ impl Renderer {
         if self.is_minimized() {
             return;
         }
+        let req_scale = if frame_params.render_scale.is_finite() {
+            frame_params.render_scale.clamp(0.5, 1.0)
+        } else {
+            1.0
+        };
+        self.render_scale = req_scale;
+        let (target_w, target_h) =
+            scaled_target_dims(self.config.width, self.config.height, req_scale);
+        if self.targets.width != target_w || self.targets.height != target_h {
+            self.rebuild_frame_targets(target_w, target_h, false);
+        }
+        let upscale_nearest = target_w != self.config.width || target_h != self.config.height;
+
         let aspect = self.config.width as f32 / self.config.height as f32;
         let cam = resolve_camera(frame_params, aspect);
         let eye = cam.eye;
@@ -2111,8 +2166,8 @@ impl Renderer {
                 eye,
                 cam.cam_right,
                 cam.cam_up,
-                self.config.width as f32,
-                self.config.height as f32,
+                target_w as f32,
+                target_h as f32,
                 cam.fov_deg,
                 frame_params.elapsed,
                 vfx.min_beam_px,
@@ -2235,8 +2290,8 @@ impl Renderer {
             self.ascii_last_zoom = zoom;
             if self.ascii_auto_scale {
                 let scale = FontAtlas::compute_auto_scale_for_zoom(
-                    self.config.width,
-                    self.config.height,
+                    target_w,
+                    target_h,
                     self.window.scale_factor(),
                     zoom,
                 );
@@ -2328,7 +2383,7 @@ impl Renderer {
                 0
             };
 
-        // Pass 1: 3D Static Meshes + Props + Skinned Models -> HDR Color + Normal/Fog G-Buffer + Depth
+        // Pass 1: 3D Static Meshes + Props + Skinned Models + Procedural Overcast Sky -> HDR Color + Normal/Fog G-Buffer + Depth
         let scene_draw_calls = run_scene_pass(
             &mut encoder,
             &ScenePassInputs {
@@ -2336,6 +2391,7 @@ impl Renderer {
                 pipelines: &self.pipelines,
                 scene_bind_group: &self.scene_bind_group,
                 clear_color: frame_params.environment.clear_color,
+                draw_sky: frame_params.environment.sky_gradient_enabled,
                 static_draws,
                 static_draw_buffer: &self.static_draw_buffer,
                 static_scene_indices: &self.static_scene_indices_scratch,
@@ -2361,13 +2417,14 @@ impl Renderer {
             },
         );
 
-        // Passes 2-4: (Optional ASCII visor) -> HDR Bloom -> Composite + ACES + Grit -> swapchain
+        // Passes 2-4: (Optional ASCII visor) -> HDR Bloom -> Composite + ACES + Grit (-> Nearest Blit if scaled) -> swapchain
         let post_draw_calls = run_post_passes(
             &mut encoder,
             &self.targets,
             &self.pipelines,
             &frame_view,
             run_ascii,
+            upscale_nearest,
         );
 
         // Pass 5: Crisp native-resolution 2D UI & text overlay directly onto swapchain
@@ -2504,6 +2561,12 @@ mod tests {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("test_nearest_sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
         let ascii_params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("test_ascii_params"),
             contents: bytemuck::bytes_of(&atlas.params),
@@ -2524,7 +2587,7 @@ mod tests {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let targets = FrameTargets::new(
+        let mut targets = FrameTargets::new(
             &device,
             &layouts,
             width,
@@ -2536,6 +2599,8 @@ mod tests {
                 ascii_params_buffer: &ascii_params_buffer,
                 post_uniform_buffer: &post_uniform_buffer,
                 linear_sampler: &linear_sampler,
+                nearest_sampler: &nearest_sampler,
+                output_format: surface_format,
             },
         );
 
@@ -2694,6 +2759,25 @@ mod tests {
         });
         let output_view = output_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let mut ui_renderer = UiRenderer::new(
+            &device,
+            &layouts.ui_bgl,
+            atlas.font().clone(),
+            surface_format,
+            (width, height),
+        );
+        let mut ui_list = UiDrawList::new();
+        ui_list.rect(Vec2::new(4.0, 4.0), Vec2::new(40.0, 20.0), Vec4::ONE);
+        ui_list.text(Vec2::new(6.0, 6.0), 12.0, Vec4::ONE, "HUD");
+        ui_renderer.prepare(
+            &device,
+            &queue,
+            &layouts.ui_bgl,
+            &ui_list,
+            (width, height),
+            surface_format,
+        );
+
         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("test_vfx_frame_encoder"),
@@ -2726,6 +2810,7 @@ mod tests {
                 pipelines: &pipelines,
                 scene_bind_group: &scene_bind_group,
                 clear_color: Vec3::new(0.02, 0.025, 0.03),
+                draw_sky: true,
                 static_draws: &static_draws,
                 static_draw_buffer: &static_draw_buffer,
                 static_scene_indices: &[(0, 0)],
@@ -2737,7 +2822,7 @@ mod tests {
                 skinned_scene_groups: &[],
             },
         );
-        assert_eq!(scene_draws, 1);
+        assert_eq!(scene_draws, 2); // 1 static mesh + 1 procedural overcast sky pass
 
         let vfx_draws = run_vfx_pass(
             &mut encoder,
@@ -2752,19 +2837,70 @@ mod tests {
         );
         assert_eq!(vfx_draws, 5);
 
-        // Validate both the bypassed default 3D post path and the optional ASCII visor path.
+        // Validate both the bypassed default 3D post path and the optional ASCII visor path at 1.0 scale.
         let direct_post_draws =
-            run_post_passes(&mut encoder, &targets, &pipelines, &output_view, false);
+            run_post_passes(&mut encoder, &targets, &pipelines, &output_view, false, false);
         assert_eq!(direct_post_draws, 8);
         let ascii_post_draws =
-            run_post_passes(&mut encoder, &targets, &pipelines, &output_view, true);
+            run_post_passes(&mut encoder, &targets, &pipelines, &output_view, true, false);
         assert_eq!(ascii_post_draws, 9);
+        let ui_draws = run_ui_pass(&mut encoder, &output_view, (width, height), &pipelines.ui, &ui_renderer);
+        assert!(ui_draws >= 1);
+
+        // Dynamically switch render_scale: 1.0 -> 0.70 -> 0.50 -> 1.0 and validate scaled scene/post + nearest blit + native UI.
+        for scale in [0.70_f32, 0.50_f32, 1.0_f32] {
+            let (rw, rh) = scaled_target_dims(width, height, scale);
+            targets = FrameTargets::new(
+                &device,
+                &layouts,
+                rw,
+                rh,
+                &TargetBuffers {
+                    atlas_view: &atlas.view,
+                    cell_dims: (atlas.params.cell_w, atlas.params.cell_h),
+                    cached_atlas_views: atlas.cached_views(),
+                    ascii_params_buffer: &ascii_params_buffer,
+                    post_uniform_buffer: &post_uniform_buffer,
+                    linear_sampler: &linear_sampler,
+                    nearest_sampler: &nearest_sampler,
+                    output_format: surface_format,
+                },
+            );
+            assert_eq!((targets.width, targets.height), (rw, rh));
+            let s_draws = run_scene_pass(
+                &mut encoder,
+                &ScenePassInputs {
+                    targets: &targets,
+                    pipelines: &pipelines,
+                    scene_bind_group: &scene_bind_group,
+                    clear_color: Vec3::new(0.03, 0.036, 0.031),
+                    draw_sky: true,
+                    static_draws: &static_draws,
+                    static_draw_buffer: &static_draw_buffer,
+                    static_scene_indices: &[(0, 0)],
+                    prop_draws: &[],
+                    prop_instance_buffer: &prop_instance_buffer,
+                    prop_scene_batches: &[],
+                    skinned_batches: &[],
+                    skinned_instance_bg: &skinned_instance_bg,
+                    skinned_scene_groups: &[],
+                },
+            );
+            assert_eq!(s_draws, 2);
+            let upscale = rw != width || rh != height;
+            let p_draws =
+                run_post_passes(&mut encoder, &targets, &pipelines, &output_view, false, upscale);
+            assert_eq!(p_draws, if upscale { 9 } else { 8 });
+            let u_draws =
+                run_ui_pass(&mut encoder, &output_view, (width, height), &pipelines.ui, &ui_renderer);
+            assert!(u_draws >= 1);
+        }
 
         queue.submit(std::iter::once(encoder.finish()));
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
         if let Some(err) = pollster::block_on(guard.pop()) {
-            panic!("wgpu validation error while encoding VFX frame: {err}");
+            panic!("wgpu validation error while encoding VFX/render_scale frame: {err}");
         }
     }
 

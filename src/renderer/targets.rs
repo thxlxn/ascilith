@@ -424,6 +424,20 @@ impl ShadowResources {
     }
 }
 
+/// Computes clamped internal 3D/post target dimensions `(width, height)` for `render_scale` in `0.5..=1.0`.
+pub(crate) fn scaled_target_dims(vp_w: u32, vp_h: u32, render_scale: f32) -> (u32, u32) {
+    let scale = if render_scale.is_finite() {
+        render_scale.clamp(0.5, 1.0)
+    } else {
+        1.0
+    };
+    let w_nat = vp_w.max(1);
+    let h_nat = vp_h.max(1);
+    let rw = ((w_nat as f32 * scale).round() as u32).clamp(1, w_nat);
+    let rh = ((h_nat as f32 * scale).round() as u32).clamp(1, h_nat);
+    (rw, rh)
+}
+
 pub(crate) struct TargetBuffers<'a> {
     pub atlas_view: &'a wgpu::TextureView,
     pub cell_dims: (u32, u32),
@@ -431,15 +445,20 @@ pub(crate) struct TargetBuffers<'a> {
     pub ascii_params_buffer: &'a wgpu::Buffer,
     pub post_uniform_buffer: &'a wgpu::Buffer,
     pub linear_sampler: &'a wgpu::Sampler,
+    pub nearest_sampler: &'a wgpu::Sampler,
+    pub output_format: wgpu::TextureFormat,
 }
 
 pub(crate) struct FrameTargets {
+    pub width: u32,
+    pub height: u32,
     pub depth_view: wgpu::TextureView,
     pub scene_color_view: wgpu::TextureView,
     pub scene_normal_view: wgpu::TextureView,
     pub ascii_view: wgpu::TextureView,
     pub bloom_a_view: wgpu::TextureView,
     pub bloom_b_view: wgpu::TextureView,
+    pub post_output_view: wgpu::TextureView,
     ascii_bg_cache: Vec<((u32, u32), wgpu::BindGroup)>,
     active_ascii_bg: usize,
     pub extract_scene_bg: wgpu::BindGroup,
@@ -448,6 +467,7 @@ pub(crate) struct FrameTargets {
     pub blur_v_bg: wgpu::BindGroup,
     pub composite_scene_bg: wgpu::BindGroup,
     pub composite_ascii_bg: wgpu::BindGroup,
+    pub blit_bg: wgpu::BindGroup,
 }
 
 fn create_tex_view(
@@ -520,11 +540,20 @@ impl FrameTargets {
         height: u32,
         buffers: &TargetBuffers<'_>,
     ) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
         let depth_view = create_tex_view(device, "depth_tex", width, height, DEPTH_FORMAT);
         let scene_color_view = create_tex_view(device, "scene_color", width, height, HDR_FORMAT);
         let scene_normal_view =
             create_tex_view(device, "scene_normal", width, height, NORMAL_FORMAT);
         let ascii_view = create_tex_view(device, "ascii_hdr", width, height, HDR_FORMAT);
+        let post_output_view = create_tex_view(
+            device,
+            "post_output_scaled",
+            width,
+            height,
+            buffers.output_format,
+        );
 
         // Half-resolution HDR bloom targets for crisp anti-firefly downsample + soft wide halos.
         let bw = (width / 2).max(1);
@@ -564,7 +593,7 @@ impl FrameTargets {
             ascii_bg_cache.len() - 1
         };
 
-        let make_single = |label: &str, view: &wgpu::TextureView| {
+        let make_single = |label: &str, view: &wgpu::TextureView, sampler: &wgpu::Sampler| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
                 layout: &layouts.bloom_single_bgl,
@@ -575,7 +604,7 @@ impl FrameTargets {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::Sampler(buffers.linear_sampler),
+                        resource: wgpu::BindingResource::Sampler(sampler),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -585,10 +614,13 @@ impl FrameTargets {
             })
         };
 
-        let extract_scene_bg = make_single("extract_scene_bg", &scene_color_view);
-        let extract_ascii_bg = make_single("extract_ascii_bg", &ascii_view);
-        let blur_h_bg = make_single("blur_h_bg", &bloom_a_view);
-        let blur_v_bg = make_single("blur_v_bg", &bloom_b_view);
+        let extract_scene_bg =
+            make_single("extract_scene_bg", &scene_color_view, buffers.linear_sampler);
+        let extract_ascii_bg =
+            make_single("extract_ascii_bg", &ascii_view, buffers.linear_sampler);
+        let blur_h_bg = make_single("blur_h_bg", &bloom_a_view, buffers.linear_sampler);
+        let blur_v_bg = make_single("blur_v_bg", &bloom_b_view, buffers.linear_sampler);
+        let blit_bg = make_single("blit_nearest_bg", &post_output_view, buffers.nearest_sampler);
 
         let make_composite = |label: &str, view: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -619,12 +651,15 @@ impl FrameTargets {
         let composite_ascii_bg = make_composite("composite_ascii_bg", &ascii_view);
 
         Self {
+            width,
+            height,
             depth_view,
             scene_color_view,
             scene_normal_view,
             ascii_view,
             bloom_a_view,
             bloom_b_view,
+            post_output_view,
             ascii_bg_cache,
             active_ascii_bg,
             extract_scene_bg,
@@ -633,6 +668,7 @@ impl FrameTargets {
             blur_v_bg,
             composite_scene_bg,
             composite_ascii_bg,
+            blit_bg,
         }
     }
 

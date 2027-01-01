@@ -65,6 +65,7 @@ pub(crate) struct ScenePassInputs<'a> {
     pub pipelines: &'a Pipelines,
     pub scene_bind_group: &'a wgpu::BindGroup,
     pub clear_color: Vec3,
+    pub draw_sky: bool,
     pub static_draws: &'a [StaticMeshDraw<'a>],
     pub static_draw_buffer: &'a wgpu::Buffer,
     pub static_scene_indices: &'a [(usize, u32)],
@@ -345,6 +346,14 @@ pub(crate) fn run_scene_pass(
         );
     }
 
+    // Zero-overdraw procedural overcast sky/horizon gradient rendered only onto background pixels (depth == 1.0)
+    if inputs.draw_sky {
+        pass.set_pipeline(&inputs.pipelines.sky);
+        pass.set_bind_group(0, inputs.scene_bind_group, &[]);
+        pass.draw(0..3, 0..1);
+        draws += 1;
+    }
+
     draws
 }
 
@@ -417,6 +426,7 @@ pub(crate) fn run_post_passes(
     pipelines: &Pipelines,
     frame_view: &wgpu::TextureView,
     run_ascii: bool,
+    upscale_nearest: bool,
 ) -> u32 {
     let mut draws = 0u32;
 
@@ -465,20 +475,41 @@ pub(crate) fn run_post_passes(
         draws += 2;
     }
 
-    // Composite + ACES filmic tonemap + color grading + subtle grit -> swapchain
+    // Composite + ACES filmic tonemap + color grading + subtle grit:
+    // - At native scale (upscale_nearest == false): render straight to swapchain.
+    // - At retro render_scale < 1.0: render at internal scaled resolution, then blit with FilterMode::Nearest.
     let composite_bg = if run_ascii {
         &targets.composite_ascii_bg
     } else {
         &targets.composite_scene_bg
     };
-    run_fullscreen_pass(
-        encoder,
-        "composite_pass",
-        frame_view,
-        &pipelines.composite,
-        composite_bg,
-    );
-    draws += 1;
+    if upscale_nearest {
+        run_fullscreen_pass(
+            encoder,
+            "composite_pass_scaled",
+            &targets.post_output_view,
+            &pipelines.composite,
+            composite_bg,
+        );
+        draws += 1;
+        run_fullscreen_pass(
+            encoder,
+            "blit_nearest_pass",
+            frame_view,
+            &pipelines.blit,
+            &targets.blit_bg,
+        );
+        draws += 1;
+    } else {
+        run_fullscreen_pass(
+            encoder,
+            "composite_pass",
+            frame_view,
+            &pipelines.composite,
+            composite_bg,
+        );
+        draws += 1;
+    }
 
     draws
 }

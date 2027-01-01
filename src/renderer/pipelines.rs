@@ -10,6 +10,7 @@ use std::path::Path;
 
 const SHADOW_WGSL: &str = include_str!("../../shaders/shadow.wgsl");
 const SCENE_WGSL: &str = include_str!("../../shaders/scene.wgsl");
+const SKY_WGSL: &str = include_str!("../../shaders/sky.wgsl");
 const PROP_WGSL: &str = include_str!("../../shaders/prop.wgsl");
 const CHARACTER_WGSL: &str = include_str!("../../shaders/character.wgsl");
 const VFX_WGSL: &str = include_str!("../../shaders/vfx.wgsl");
@@ -21,6 +22,7 @@ fn embedded_shader(file: &str) -> &'static str {
     match file {
         "shadow.wgsl" => SHADOW_WGSL,
         "scene.wgsl" => SCENE_WGSL,
+        "sky.wgsl" => SKY_WGSL,
         "prop.wgsl" => PROP_WGSL,
         "character.wgsl" => CHARACTER_WGSL,
         "vfx.wgsl" => VFX_WGSL,
@@ -273,6 +275,52 @@ fn build_scene_pipeline(
     });
     if let Some(err) = pollster::block_on(guard.pop()) {
         return Err(format!("scene.wgsl: {err}"));
+    }
+    Ok(pipeline)
+}
+
+fn build_sky_pipeline(
+    device: &wgpu::Device,
+    layouts: &Layouts,
+    shader_dir: Option<&Path>,
+) -> Result<wgpu::RenderPipeline, String> {
+    let (label, src) = load_shader_source("sky.wgsl", shader_dir)?;
+    let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let shader = create_shader_module(device, &label, src);
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("sky_layout"),
+        bind_group_layouts: &[Some(&layouts.scene_bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sky_pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &gbuffer_targets(),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    if let Some(err) = pollster::block_on(guard.pop()) {
+        return Err(format!("sky.wgsl: {err}"));
     }
     Ok(pipeline)
 }
@@ -545,20 +593,20 @@ fn build_ascii_pipeline(
     Ok(pipeline)
 }
 
+struct BloomPipelines {
+    extract: wgpu::RenderPipeline,
+    blur_h: wgpu::RenderPipeline,
+    blur_v: wgpu::RenderPipeline,
+    composite: wgpu::RenderPipeline,
+    blit: wgpu::RenderPipeline,
+}
+
 fn build_bloom_pipelines(
     device: &wgpu::Device,
     layouts: &Layouts,
     surface_format: wgpu::TextureFormat,
     shader_dir: Option<&Path>,
-) -> Result<
-    (
-        wgpu::RenderPipeline,
-        wgpu::RenderPipeline,
-        wgpu::RenderPipeline,
-        wgpu::RenderPipeline,
-    ),
-    String,
-> {
+) -> Result<BloomPipelines, String> {
     let (label, src) = load_shader_source("bloom.wgsl", shader_dir)?;
     let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let shader = create_shader_module(device, &label, src);
@@ -606,11 +654,25 @@ fn build_bloom_pipelines(
         "fs_composite",
         surface_format,
     );
+    let blit = make_fullscreen_pipeline(
+        device,
+        "post_blit_nearest",
+        &single_layout,
+        &shader,
+        "fs_blit",
+        surface_format,
+    );
 
     if let Some(err) = pollster::block_on(guard.pop()) {
         return Err(format!("bloom.wgsl: {err}"));
     }
-    Ok((extract, blur_h, blur_v, composite))
+    Ok(BloomPipelines {
+        extract,
+        blur_h,
+        blur_v,
+        composite,
+        blit,
+    })
 }
 
 fn build_ui_pipeline(
@@ -670,6 +732,7 @@ pub(crate) struct Pipelines {
     pub shadow_prop: wgpu::RenderPipeline,
     pub shadow_skinned: wgpu::RenderPipeline,
     pub scene: wgpu::RenderPipeline,
+    pub sky: wgpu::RenderPipeline,
     pub prop: wgpu::RenderPipeline,
     pub skinned: wgpu::RenderPipeline,
     pub vfx_beam: wgpu::RenderPipeline,
@@ -682,6 +745,7 @@ pub(crate) struct Pipelines {
     pub blur_h: wgpu::RenderPipeline,
     pub blur_v: wgpu::RenderPipeline,
     pub composite: wgpu::RenderPipeline,
+    pub blit: wgpu::RenderPipeline,
     pub ui: wgpu::RenderPipeline,
 }
 
@@ -695,12 +759,12 @@ impl Pipelines {
         let (shadow_static, shadow_prop, shadow_skinned) =
             build_shadow_pipelines(device, layouts, shader_dir)?;
         let scene = build_scene_pipeline(device, layouts, shader_dir)?;
+        let sky = build_sky_pipeline(device, layouts, shader_dir)?;
         let prop = build_prop_pipeline(device, layouts, shader_dir)?;
         let skinned = build_skinned_pipeline(device, layouts, shader_dir)?;
         let vfx = build_vfx_pipelines(device, layouts, shader_dir)?;
         let ascii = build_ascii_pipeline(device, layouts, shader_dir)?;
-        let (extract, blur_h, blur_v, composite) =
-            build_bloom_pipelines(device, layouts, surface_format, shader_dir)?;
+        let bloom = build_bloom_pipelines(device, layouts, surface_format, shader_dir)?;
         let ui = build_ui_pipeline(device, layouts, surface_format, shader_dir)?;
 
         Ok(Self {
@@ -708,6 +772,7 @@ impl Pipelines {
             shadow_prop,
             shadow_skinned,
             scene,
+            sky,
             prop,
             skinned,
             vfx_beam: vfx.beam,
@@ -716,10 +781,11 @@ impl Pipelines {
             vfx_decal_alpha: vfx.decal_alpha,
             vfx_decal_additive: vfx.decal_additive,
             ascii,
-            extract,
-            blur_h,
-            blur_v,
-            composite,
+            extract: bloom.extract,
+            blur_h: bloom.blur_h,
+            blur_v: bloom.blur_v,
+            composite: bloom.composite,
+            blit: bloom.blit,
             ui,
         })
     }
@@ -745,6 +811,13 @@ impl Pipelines {
         }
         match build_scene_pipeline(device, layouts, shader_dir) {
             Ok(p) => self.scene = p,
+            Err(e) => {
+                eprintln!("{e}");
+                ok = false;
+            }
+        }
+        match build_sky_pipeline(device, layouts, shader_dir) {
+            Ok(p) => self.sky = p,
             Err(e) => {
                 eprintln!("{e}");
                 ok = false;
@@ -785,11 +858,12 @@ impl Pipelines {
             }
         }
         match build_bloom_pipelines(device, layouts, surface_format, shader_dir) {
-            Ok((extract, blur_h, blur_v, composite)) => {
-                self.extract = extract;
-                self.blur_h = blur_h;
-                self.blur_v = blur_v;
-                self.composite = composite;
+            Ok(bloom) => {
+                self.extract = bloom.extract;
+                self.blur_h = bloom.blur_h;
+                self.blur_v = bloom.blur_v;
+                self.composite = bloom.composite;
+                self.blit = bloom.blit;
             }
             Err(e) => {
                 eprintln!("{e}");

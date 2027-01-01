@@ -3,7 +3,7 @@ struct PostUniforms {
     grade_params: vec4<f32>,   // x = vignette_strength, y = saturation, z = black_crush, w = contrast
     shadow_tint: vec4<f32>,    // rgb = cool_shadow_tint, w = midtone_desaturation
     status: vec4<f32>,         // x = contrast_spike, y = tunnel_vision, z = blur_strength, w = elapsed_time
-    grit_params: vec4<f32>,    // x = grain, y = bayer_dither (0/1), z = target_is_srgb (0/1), w = 0.0
+    grit_params: vec4<f32>,    // x = grain, y = dither_strength (0 = off), z = target_is_srgb (0/1), w = 0.0
     mode_flags: vec4<u32>,     // x = mode, y = flags, z = ascii_bypass (0/1), w = 0
 };
 
@@ -237,14 +237,20 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
         srgb += vec3<f32>(tri_noise * grain_amp * grain_mask);
     }
 
-    if post.grit_params.y > 0.5 {
+    let dither_str = post.grit_params.y;
+    if dither_str > 0.0001 {
         let px = vec2<u32>(in.pos.xy);
         let b_idx = (px.y & 3u) * 4u + (px.x & 3u);
-        let dither = ((BAYER4[b_idx] + 0.5) / 16.0 - 0.5) * (1.25 / 255.0);
+        let dither = ((BAYER4[b_idx] + 0.5) / 16.0 - 0.5) * (dither_str * (2.5 / 255.0));
         srgb += vec3<f32>(dither);
     }
 
     srgb = clamp(srgb, vec3<f32>(0.0), vec3<f32>(1.0));
     let out_rgb = select(srgb, srgb_to_lin(srgb), post.grit_params.z > 0.5);
     return vec4<f32>(out_rgb, 1.0);
+}
+
+@fragment
+fn fs_blit(in: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSample(src_tex, lin_sampler, in.uv).rgb, 1.0);
 }
