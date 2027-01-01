@@ -19,6 +19,7 @@ use crate::mesh::{ShadowBox, StaticDrawInstanceRaw, StaticMesh, StaticMeshData, 
 use crate::preview::{PreviewCamera, PreviewSubject, PreviewTarget};
 use crate::prop::{
     upload_rgba_texture, PropDraw, PropInstanceRaw, PropMaterialDesc, PropMeshData, PropModel,
+    PropTexturedMaterial, SceneMarker,
 };
 use crate::skinned::{SkinnedBatch, SkinnedInstanceGpu, SkinnedModel, MAX_JOINTS};
 use crate::ui::{UiDrawList, UiRenderer, UiTextureId};
@@ -953,6 +954,29 @@ impl Renderer {
             label,
             data,
             material,
+        )
+    }
+
+    /// Uploads a multi-material, procedurally textured [`PropModel`] with optional scene markers.
+    ///
+    /// Textures are bound with the engine's nearest-neighbor repeat sampler so low-resolution
+    /// pixel textures remain razor-sharp.
+    pub fn upload_prop_parts(
+        &self,
+        label: &str,
+        parts: &[(&PropMeshData, &PropTexturedMaterial)],
+        markers: Vec<SceneMarker>,
+    ) -> Result<PropModel, String> {
+        PropModel::from_parts(
+            &self.device,
+            &self.queue,
+            &self.layouts.prop_material_bgl,
+            &self.repeat_sampler,
+            &self.prop_white_view,
+            &self.prop_black_view,
+            label,
+            parts,
+            markers,
         )
     }
 

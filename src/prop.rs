@@ -1,6 +1,7 @@
 use crate::renderer::pack_cutaway_flags;
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat3, Mat4, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
+use std::f32::consts::TAU;
 use std::path::Path;
 use wgpu::util::DeviceExt;
 
@@ -51,6 +52,76 @@ impl PropMaterialDesc {
     }
 }
 
+/// CPU-side RGBA8 pixel buffer for procedurally textured [`PropModel`] materials.
+#[derive(Clone, Debug)]
+pub struct PropTextureData {
+    /// Texture width in pixels (`>= 1`).
+    pub width: u32,
+    /// Texture height in pixels (`>= 1`).
+    pub height: u32,
+    /// Tightly packed row-major sRGB RGBA8 pixel bytes (`width * height * 4`).
+    pub rgba: Vec<u8>,
+}
+
+impl PropTextureData {
+    /// Validates and constructs an RGBA8 procedural texture buffer.
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err("Procedural texture dimensions must be >= 1x1".to_string());
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "Procedural texture dimensions overflow".to_string())?;
+        if rgba.len() != expected {
+            return Err(format!(
+                "Procedural texture byte length mismatch: expected {expected} ({width}x{height}x4), got {}",
+                rgba.len()
+            ));
+        }
+        Ok(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+}
+
+/// Procedural material combining [`PropMaterialDesc`] surface scalars with optional
+/// point-sampled (`FilterMode::Nearest`) RGBA8 albedo and emissive textures.
+#[derive(Clone, Debug, Default)]
+pub struct PropTexturedMaterial {
+    /// Linear base color multiplier, emissive RGB, roughness, and metallic factors.
+    pub desc: PropMaterialDesc,
+    /// Optional RGBA8 sRGB albedo texture (falls back to opaque white when `None`).
+    pub albedo: Option<PropTextureData>,
+    /// Optional RGBA8 sRGB emissive texture (multiplied by `desc.emissive` in `prop.wgsl`).
+    pub emissive: Option<PropTextureData>,
+}
+
+impl PropTexturedMaterial {
+    /// Creates an untextured procedural material from scalar factors.
+    pub fn from_desc(desc: PropMaterialDesc) -> Self {
+        Self {
+            desc,
+            albedo: None,
+            emissive: None,
+        }
+    }
+
+    /// Attaches a procedural RGBA8 albedo texture.
+    pub fn with_albedo(mut self, albedo: PropTextureData) -> Self {
+        self.albedo = Some(albedo);
+        self
+    }
+
+    /// Attaches a procedural RGBA8 emissive texture.
+    pub fn with_emissive_texture(mut self, emissive: PropTextureData) -> Self {
+        self.emissive = Some(emissive);
+        self
+    }
+}
+
 /// CPU-side builder for procedural GPU-instanced [`PropModel`] geometry.
 #[derive(Clone, Debug, Default)]
 pub struct PropMeshData {
@@ -64,6 +135,11 @@ impl PropMeshData {
     /// Creates an empty procedural prop mesh builder.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns `true` when no geometry has been appended yet.
+    pub fn is_empty(&self) -> bool {
+        self.vertices.is_empty() || self.indices.is_empty()
     }
 
     /// Appends a flat-shaded quad oriented toward `outward_hint`.
@@ -184,6 +260,233 @@ impl PropMeshData {
                 [0.0, 0.0],
                 [1.0, 1.0],
             );
+        }
+    }
+
+    /// Appends an axis-aligned box with custom face UV bounds.
+    pub fn push_box_uv(
+        &mut self,
+        min: [f32; 3],
+        max: [f32; 3],
+        uv_min: [f32; 2],
+        uv_max: [f32; 2],
+    ) {
+        let faces: [([[f32; 3]; 4], [f32; 3]); 6] = [
+            (
+                [
+                    [min[0], min[1], max[2]],
+                    [max[0], min[1], max[2]],
+                    [max[0], max[1], max[2]],
+                    [min[0], max[1], max[2]],
+                ],
+                [0.0, 0.0, 1.0],
+            ),
+            (
+                [
+                    [max[0], min[1], min[2]],
+                    [min[0], min[1], min[2]],
+                    [min[0], max[1], min[2]],
+                    [max[0], max[1], min[2]],
+                ],
+                [0.0, 0.0, -1.0],
+            ),
+            (
+                [
+                    [max[0], min[1], max[2]],
+                    [max[0], min[1], min[2]],
+                    [max[0], max[1], min[2]],
+                    [max[0], max[1], max[2]],
+                ],
+                [1.0, 0.0, 0.0],
+            ),
+            (
+                [
+                    [min[0], min[1], min[2]],
+                    [min[0], min[1], max[2]],
+                    [min[0], max[1], max[2]],
+                    [min[0], max[1], min[2]],
+                ],
+                [-1.0, 0.0, 0.0],
+            ),
+            (
+                [
+                    [min[0], max[1], max[2]],
+                    [max[0], max[1], max[2]],
+                    [max[0], max[1], min[2]],
+                    [min[0], max[1], min[2]],
+                ],
+                [0.0, 1.0, 0.0],
+            ),
+            (
+                [
+                    [min[0], min[1], min[2]],
+                    [max[0], min[1], min[2]],
+                    [max[0], min[1], max[2]],
+                    [min[0], min[1], max[2]],
+                ],
+                [0.0, -1.0, 0.0],
+            ),
+        ];
+
+        for (corners, hint) in faces {
+            self.push_quad(
+                corners[0], corners[1], corners[2], corners[3], hint, uv_min, uv_max,
+            );
+        }
+    }
+
+    /// Appends an arbitrarily oriented box centered at `center` with `half_extents` and
+    /// consistent world-density UVs scaled by `uv_scale` (tiles per meter).
+    pub fn push_oriented_box(
+        &mut self,
+        center: Vec3,
+        half_extents: Vec3,
+        rotation: Quat,
+        uv_scale: f32,
+    ) {
+        self.push_tapered_box(
+            center,
+            [half_extents.x, half_extents.z],
+            [half_extents.x, half_extents.z],
+            half_extents.y,
+            rotation,
+            uv_scale,
+        );
+    }
+
+    /// Appends a tapered frustum/beveled box with independent top (`+Y`) and bottom (`-Y`)
+    /// XZ half-extents, rotated by `rotation` around `center`.
+    pub fn push_tapered_box(
+        &mut self,
+        center: Vec3,
+        top_half_xz: [f32; 2],
+        bottom_half_xz: [f32; 2],
+        half_height: f32,
+        rotation: Quat,
+        uv_scale: f32,
+    ) {
+        let q = rotation.normalize();
+        let tx = top_half_xz[0].abs().max(1e-4);
+        let tz = top_half_xz[1].abs().max(1e-4);
+        let bx = bottom_half_xz[0].abs().max(1e-4);
+        let bz = bottom_half_xz[1].abs().max(1e-4);
+        let hy = half_height.abs().max(1e-4);
+        let us = uv_scale.max(0.01);
+
+        let pt = |v: Vec3| (center + q * v).to_array();
+        let b00 = pt(Vec3::new(-bx, -hy, -bz));
+        let b10 = pt(Vec3::new(bx, -hy, -bz));
+        let b11 = pt(Vec3::new(bx, -hy, bz));
+        let b01 = pt(Vec3::new(-bx, -hy, bz));
+        let t00 = pt(Vec3::new(-tx, hy, -tz));
+        let t10 = pt(Vec3::new(tx, hy, -tz));
+        let t11 = pt(Vec3::new(tx, hy, tz));
+        let t01 = pt(Vec3::new(-tx, hy, tz));
+
+        let wx = (bx + tx) * us;
+        let wz = (bz + tz) * us;
+        let wy = (2.0 * hy) * us;
+
+        // +Z front, -Z back, +X right, -X left, +Y top, -Y bottom
+        let faces: [([[f32; 3]; 4], Vec3, [f32; 2]); 6] = [
+            ([b01, b11, t11, t01], Vec3::Z, [wx, wy]),
+            ([b10, b00, t00, t10], Vec3::NEG_Z, [wx, wy]),
+            ([b11, b10, t10, t11], Vec3::X, [wz, wy]),
+            ([b00, b01, t01, t00], Vec3::NEG_X, [wz, wy]),
+            ([t01, t11, t10, t00], Vec3::Y, [2.0 * tx * us, 2.0 * tz * us]),
+            ([b00, b10, b11, b01], Vec3::NEG_Y, [2.0 * bx * us, 2.0 * bz * us]),
+        ];
+
+        for (c, local_n, uv_max) in faces {
+            let hint = (q * local_n).to_array();
+            self.push_quad(c[0], c[1], c[2], c[3], hint, [0.0, 0.0], uv_max);
+        }
+    }
+
+    /// Appends a closed faceted cylinder between `p0` and `p1` with `sides` radial segments
+    /// (`>= 3`) and world-density UVs scaled by `uv_scale`.
+    pub fn push_cylinder(
+        &mut self,
+        p0: Vec3,
+        p1: Vec3,
+        radius: f32,
+        sides: u32,
+        uv_scale: f32,
+    ) {
+        let axis = p1 - p0;
+        let len = axis.length();
+        if len < 1e-5 || radius <= 1e-5 {
+            return;
+        }
+        let dir = axis / len;
+        let n_sides = sides.max(3) as usize;
+        let ref_up = if dir.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
+        let u_ax = dir.cross(ref_up).normalize();
+        let v_ax = dir.cross(u_ax).normalize();
+        let us = uv_scale.max(0.01);
+        let circ = TAU * radius;
+
+        let mut ring0 = Vec::with_capacity(n_sides);
+        let mut ring1 = Vec::with_capacity(n_sides);
+        let mut radials = Vec::with_capacity(n_sides);
+        for i in 0..n_sides {
+            let theta = (i as f32 / n_sides as f32) * TAU;
+            let rad = u_ax * theta.cos() + v_ax * theta.sin();
+            radials.push(rad);
+            ring0.push(p0 + rad * radius);
+            ring1.push(p1 + rad * radius);
+        }
+
+        // Side quads
+        for i in 0..n_sides {
+            let j = (i + 1) % n_sides;
+            let u0 = (i as f32 / n_sides as f32) * circ * us;
+            let u1 = ((i + 1) as f32 / n_sides as f32) * circ * us;
+            let hint = (radials[i] + radials[j]).normalize_or_zero().to_array();
+            self.push_quad(
+                ring0[i].to_array(),
+                ring0[j].to_array(),
+                ring1[j].to_array(),
+                ring1[i].to_array(),
+                hint,
+                [u0, 0.0],
+                [u1, len * us],
+            );
+        }
+
+        // End caps (triangle fans)
+        for (center, ring, cap_n, reverse) in [
+            (p0, &ring0, -dir, true),
+            (p1, &ring1, dir, false),
+        ] {
+            let base = self.vertices.len() as u32;
+            let cn = cap_n.to_array();
+            self.vertices.push(PropVertex {
+                position: center.to_array(),
+                normal: cn,
+                uv: [0.5 * radius * us, 0.5 * radius * us],
+            });
+            for (i, pos) in ring.iter().enumerate() {
+                let theta = (i as f32 / n_sides as f32) * TAU;
+                self.vertices.push(PropVertex {
+                    position: pos.to_array(),
+                    normal: cn,
+                    uv: [
+                        (0.5 + 0.5 * theta.cos()) * radius * us,
+                        (0.5 + 0.5 * theta.sin()) * radius * us,
+                    ],
+                });
+            }
+            for i in 0..n_sides {
+                let j = (i + 1) % n_sides;
+                let v1 = base + 1 + i as u32;
+                let v2 = base + 1 + j as u32;
+                if reverse {
+                    self.indices.extend_from_slice(&[base, v2, v1]);
+                } else {
+                    self.indices.extend_from_slice(&[base, v1, v2]);
+                }
+            }
         }
     }
 }
@@ -1215,6 +1518,160 @@ impl PropModel {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        material_layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        white_view: &wgpu::TextureView,
+        black_view: &wgpu::TextureView,
+        label: &str,
+        parts: &[(&PropMeshData, &PropTexturedMaterial)],
+        markers: Vec<SceneMarker>,
+    ) -> Result<Self, String> {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let mut submeshes = Vec::new();
+        let mut materials = Vec::new();
+        let mut aabb_min = Vec3::splat(f32::INFINITY);
+        let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
+        let mut albedo_texture_count = 0usize;
+        let mut emissive_texture_count = 0usize;
+
+        for (part_idx, (data, mat)) in parts.iter().enumerate() {
+            if data.vertices.is_empty() || data.indices.is_empty() {
+                continue;
+            }
+            let base_vert = vertices.len() as u32;
+            let idx_start = indices.len() as u32;
+            for v in &data.vertices {
+                let p = Vec3::from_array(v.position);
+                aabb_min = aabb_min.min(p);
+                aabb_max = aabb_max.max(p);
+                vertices.push(*v);
+            }
+            indices.extend(data.indices.iter().map(|&idx| base_vert + idx));
+            let idx_count = indices.len() as u32 - idx_start;
+
+            let uploaded_albedo = mat.albedo.as_ref().map(|tex| {
+                albedo_texture_count += 1;
+                upload_rgba_texture(
+                    device,
+                    queue,
+                    &format!("{label}_p{part_idx}_albedo"),
+                    tex.width,
+                    tex.height,
+                    &tex.rgba,
+                )
+            });
+            let uploaded_emissive = mat.emissive.as_ref().map(|tex| {
+                emissive_texture_count += 1;
+                upload_rgba_texture(
+                    device,
+                    queue,
+                    &format!("{label}_p{part_idx}_emissive"),
+                    tex.width,
+                    tex.height,
+                    &tex.rgba,
+                )
+            });
+
+            let emissive_nonzero = mat.desc.emissive[0] > 1e-4
+                || mat.desc.emissive[1] > 1e-4
+                || mat.desc.emissive[2] > 1e-4;
+            let has_emissive = uploaded_emissive.is_some() || emissive_nonzero;
+            let albedo_view = uploaded_albedo.as_ref().unwrap_or(white_view);
+            let emissive_view = if let Some(ref view) = uploaded_emissive {
+                view
+            } else if emissive_nonzero {
+                white_view
+            } else {
+                black_view
+            };
+
+            let uniforms = PropMaterialUniforms {
+                base_color_factor: mat.desc.base_color,
+                emissive_factor: [
+                    mat.desc.emissive[0],
+                    mat.desc.emissive[1],
+                    mat.desc.emissive[2],
+                    -1.0,
+                ],
+                flags: [
+                    if has_emissive { 1.0 } else { 0.0 },
+                    mat.desc.roughness.clamp(0.05, 1.0),
+                    mat.desc.metallic.clamp(0.0, 1.0),
+                    0.0,
+                ],
+            };
+            let mat_index = materials.len();
+            materials.push(create_material_bind_group(
+                device,
+                material_layout,
+                sampler,
+                &format!("{label}_p{part_idx}"),
+                &uniforms,
+                albedo_view,
+                emissive_view,
+            ));
+            submeshes.push(PropSubMesh {
+                index_start: idx_start,
+                index_count: idx_count,
+                material_index: mat_index,
+            });
+        }
+
+        if vertices.is_empty() || submeshes.is_empty() {
+            return Err(format!(
+                "Procedural prop {label} contains no non-empty triangle parts"
+            ));
+        }
+
+        let bounds = if aabb_min.is_finite() && aabb_max.is_finite() {
+            PropBounds {
+                min: aabb_min,
+                max: aabb_max,
+            }
+        } else {
+            PropBounds::default()
+        };
+
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("{label}_prop_vertices")),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("{label}_prop_indices")),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        let material_count = materials.len();
+        let vertex_count = vertices.len() as u32;
+        let total_indices = indices.len() as u32;
+
+        Ok(Self {
+            lods: vec![PropLodLevel {
+                vertex_buffer,
+                index_buffer,
+                total_indices,
+                submeshes,
+                materials,
+                vertex_count,
+                max_distance: f32::INFINITY,
+            }],
+            markers,
+            name: label.to_string(),
+            bounds,
+            vertex_count,
+            material_count,
+            albedo_texture_count,
+            emissive_texture_count,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_glb(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1585,5 +2042,49 @@ mod tests {
         assert_eq!(extracted.indices, vec![0, 2, 1]);
         let n = Vec3::from_array(extracted.vertices[0].normal);
         assert!((n - Vec3::Z).length() < 1e-4, "expected +Z normal, got {n}");
+    }
+
+    #[test]
+    fn procedural_mesh_primitives_and_texture_validation_work() {
+        assert!(PropTextureData::new(0, 4, vec![]).is_err());
+        assert!(PropTextureData::new(4, 4, vec![0u8; 16]).is_err());
+        let tex = PropTextureData::new(4, 4, vec![255u8; 64]).expect("valid 4x4 rgba");
+        assert_eq!(tex.width, 4);
+        assert_eq!(tex.height, 4);
+
+        let mut mesh = PropMeshData::new();
+        assert!(mesh.is_empty());
+        mesh.push_oriented_box(
+            Vec3::new(0.0, -0.1, 0.05),
+            Vec3::new(0.1, 0.15, 0.05),
+            Quat::from_rotation_x(0.25),
+            4.0,
+        );
+        mesh.push_tapered_box(
+            Vec3::new(0.0, -0.2, 0.08),
+            [0.08, 0.03],
+            [0.10, 0.05],
+            0.06,
+            Quat::IDENTITY,
+            4.0,
+        );
+        mesh.push_cylinder(
+            Vec3::new(-0.12, -0.35, 0.05),
+            Vec3::new(0.12, -0.35, 0.05),
+            0.04,
+            8,
+            4.0,
+        );
+        assert!(!mesh.is_empty());
+        assert_eq!(mesh.indices.len() % 3, 0);
+        for &idx in &mesh.indices {
+            assert!((idx as usize) < mesh.vertices.len());
+        }
+        for v in &mesh.vertices {
+            let n = Vec3::from_array(v.normal);
+            assert!(n.is_finite() && (n.length() - 1.0).abs() < 1e-3);
+            assert!(v.position.iter().all(|c| c.is_finite()));
+            assert!(v.uv.iter().all(|c| c.is_finite()));
+        }
     }
 }
