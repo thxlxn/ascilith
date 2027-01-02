@@ -161,6 +161,8 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     let exposure = post.bloom_exposure.w;
     let bloom_gain = post.bloom_exposure.z;
     var hdr = max(base + glow * bloom_gain, vec3<f32>(0.0)) * exposure;
+    let hdr_peak = max(hdr.r, max(hdr.g, hdr.b));
+    let glow_peak = max(glow.r, max(glow.g, glow.b)) * bloom_gain;
 
     if post.status.x > 0.0001 {
         let pivot = 0.18;
@@ -221,7 +223,21 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     let sat = post.grade_params.y;
     if abs(sat - 1.0) > 0.001 {
         let g_lum = dot(srgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        srgb = clamp(mix(vec3<f32>(g_lum), srgb, sat), vec3<f32>(0.0), vec3<f32>(1.0));
+        var eff_sat = sat;
+        if sat < 1.0 {
+            // Preserve high-luminance colored emissives (green chest status LED, muzzle flashes,
+            // sparks) and their immediate bloom glow while unifying concrete, fog, and gear
+            // into a bleak desaturated charcoal/olive-ash palette.
+            let s_max = max(srgb.r, max(srgb.g, srgb.b));
+            let s_min = min(srgb.r, min(srgb.g, srgb.b));
+            let s_chroma = (s_max - s_min) / max(s_max, 0.001);
+            let hdr_em = smoothstep(0.80, 1.85, hdr_peak);
+            let bloom_em = smoothstep(0.08, 0.45, glow_peak);
+            let em_mask = max(hdr_em, bloom_em) * smoothstep(0.22, 0.52, s_chroma);
+            let preserve_gate = smoothstep(0.0, 0.12, sat);
+            eff_sat = mix(sat, max(sat, 0.94), em_mask * preserve_gate);
+        }
+        srgb = clamp(mix(vec3<f32>(g_lum), srgb, eff_sat), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     // 3. Subtle grit finish: animated 24Hz film grain + light 4x4 Bayer dithering against 8-bit fog banding

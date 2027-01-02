@@ -340,12 +340,13 @@ impl Default for AtmosphereConfig {
             bloom_threshold: 0.78,
             bloom_knee: 0.36,
             bloom_intensity: 0.58,
-            // ACES filmic grading tuned to keep shadow form & murky fog readable
+            // ACES filmic grading tuned for bleak unified charcoal/olive-ash readability
+            // while preserving high-luminance emissives (LEDs, muzzle flashes) in bloom.wgsl.
             exposure: 1.12,
             black_crush: 0.008,
             contrast: 1.08,
-            saturation: 0.94,
-            midtone_desaturation: 0.28,
+            saturation: 0.50,
+            midtone_desaturation: 0.30,
             // Subtle grit finish + retro internal render scale
             grain_strength: 0.020,
             vignette_strength: 0.30,
