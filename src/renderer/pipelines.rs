@@ -598,7 +598,8 @@ struct BloomPipelines {
     blur_h: wgpu::RenderPipeline,
     blur_v: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
-    blit: wgpu::RenderPipeline,
+    blit_nearest: wgpu::RenderPipeline,
+    blit_sharp_nearest: wgpu::RenderPipeline,
 }
 
 fn build_bloom_pipelines(
@@ -654,12 +655,20 @@ fn build_bloom_pipelines(
         "fs_composite",
         surface_format,
     );
-    let blit = make_fullscreen_pipeline(
+    let blit_nearest = make_fullscreen_pipeline(
         device,
         "post_blit_nearest",
         &single_layout,
         &shader,
         "fs_blit",
+        surface_format,
+    );
+    let blit_sharp_nearest = make_fullscreen_pipeline(
+        device,
+        "post_blit_sharp_nearest",
+        &single_layout,
+        &shader,
+        "fs_blit_sharp_nearest",
         surface_format,
     );
 
@@ -671,7 +680,8 @@ fn build_bloom_pipelines(
         blur_h,
         blur_v,
         composite,
-        blit,
+        blit_nearest,
+        blit_sharp_nearest,
     })
 }
 
@@ -745,7 +755,8 @@ pub(crate) struct Pipelines {
     pub blur_h: wgpu::RenderPipeline,
     pub blur_v: wgpu::RenderPipeline,
     pub composite: wgpu::RenderPipeline,
-    pub blit: wgpu::RenderPipeline,
+    pub blit_nearest: wgpu::RenderPipeline,
+    pub blit_sharp_nearest: wgpu::RenderPipeline,
     pub ui: wgpu::RenderPipeline,
 }
 
@@ -785,7 +796,8 @@ impl Pipelines {
             blur_h: bloom.blur_h,
             blur_v: bloom.blur_v,
             composite: bloom.composite,
-            blit: bloom.blit,
+            blit_nearest: bloom.blit_nearest,
+            blit_sharp_nearest: bloom.blit_sharp_nearest,
             ui,
         })
     }
@@ -863,7 +875,8 @@ impl Pipelines {
                 self.blur_h = bloom.blur_h;
                 self.blur_v = bloom.blur_v;
                 self.composite = bloom.composite;
-                self.blit = bloom.blit;
+                self.blit_nearest = bloom.blit_nearest;
+                self.blit_sharp_nearest = bloom.blit_sharp_nearest;
             }
             Err(e) => {
                 eprintln!("{e}");

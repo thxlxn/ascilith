@@ -1063,8 +1063,14 @@ impl UiRenderer {
         Ok(())
     }
 
-    pub fn measure_text(&self, size_px: f32, text: &str) -> Vec2 {
-        self.atlas.measure_text(size_px, text)
+    pub fn measure_text_scaled(&self, size_px: f32, text: &str, pixels_per_point: f32) -> Vec2 {
+        let ppp = if pixels_per_point.is_finite() {
+            pixels_per_point.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        let phys_size = (size_px * ppp).clamp(MIN_TEXT_SIZE_PX, MAX_TEXT_SIZE_PX);
+        self.atlas.measure_text(phys_size, text) / ppp
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1379,6 +1385,7 @@ impl UiRenderer {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -1387,6 +1394,7 @@ impl UiRenderer {
         draw_list: &UiDrawList,
         surface_size: (u32, u32),
         surface_format: wgpu::TextureFormat,
+        pixels_per_point: f32,
     ) {
         self.surface_format = surface_format;
         self.vertices.clear();
@@ -1396,6 +1404,12 @@ impl UiRenderer {
             return;
         }
 
+        let ppp = if pixels_per_point.is_finite() {
+            pixels_per_point.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+
         let uni = UiUniforms {
             screen_size: [surface_size.0.max(1) as f32, surface_size.1.max(1) as f32],
             target_is_srgb: u32::from(is_srgb_format(surface_format)),
@@ -1403,8 +1417,8 @@ impl UiRenderer {
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uni));
 
-        // Pass 1: ensure every referenced glyph is packed into the atlas before computing UVs
-        // (avoids stale UVs if the atlas doubles in size mid-frame).
+        // Pass 1: ensure every referenced glyph is packed into the atlas at native physical size
+        // before computing UVs (avoids stale UVs if the atlas doubles in size mid-frame).
         for cmd in &draw_list.commands {
             if let UiCommandKind::Text {
                 size_px,
@@ -1413,10 +1427,11 @@ impl UiRenderer {
                 ..
             } = cmd.kind
             {
+                let phys_size = (size_px * ppp).clamp(MIN_TEXT_SIZE_PX, MAX_TEXT_SIZE_PX);
                 let text = &draw_list.text_arena[text_start..text_start + text_len];
                 for ch in text.chars() {
                     if ch != '\n' && ch != '\r' {
-                        self.atlas.ensure_glyph(ch, size_px);
+                        self.atlas.ensure_glyph(ch, phys_size);
                     }
                 }
             }
@@ -1427,15 +1442,22 @@ impl UiRenderer {
         let inv_ah = 1.0 / self.atlas.height.max(1) as f32;
         let tex_count = self.textures.len();
 
-        // Pass 2: emit vertices & coalesced batches in strict painter's order.
+        // Pass 2: emit physical-pixel vertices & coalesced batches in strict painter's order.
         for cmd in &draw_list.commands {
             let idx_start = self.indices.len() as u32;
+            let scaled_clip = cmd.clip.map(|r| UiRect::new(r.min * ppp, r.max * ppp));
             match cmd.kind {
                 UiCommandKind::Rect { min, max, color } => {
-                    let x0 = min.x.round();
-                    let y0 = min.y.round();
-                    let x1 = max.x.round();
-                    let y1 = max.y.round();
+                    let x0 = (min.x * ppp).round();
+                    let y0 = (min.y * ppp).round();
+                    let mut x1 = (max.x * ppp).round();
+                    let mut y1 = (max.y * ppp).round();
+                    if max.x > min.x && x1 <= x0 {
+                        x1 = x0 + 1.0;
+                    }
+                    if max.y > min.y && y1 <= y0 {
+                        y1 = y0 + 1.0;
+                    }
                     if x1 <= x0 || y1 <= y0 {
                         continue;
                     }
@@ -1454,19 +1476,28 @@ impl UiRenderer {
                         0,
                     );
                     let idx_end = self.indices.len() as u32;
-                    Self::push_batch(&mut self.batches, GLYPH_ATLAS_TEX_ID, cmd.clip, idx_start, idx_end);
+                    Self::push_batch(
+                        &mut self.batches,
+                        GLYPH_ATLAS_TEX_ID,
+                        scaled_clip,
+                        idx_start,
+                        idx_end,
+                    );
                 }
                 UiCommandKind::Line {
-                    mut a,
-                    mut b,
+                    a,
+                    b,
                     thickness,
                     mut color,
                 } => {
-                    let draw_w = if thickness < 1.0 {
-                        color.w *= thickness.clamp(0.0, 1.0);
+                    let mut a = a * ppp;
+                    let mut b = b * ppp;
+                    let phys_thick = thickness * ppp;
+                    let draw_w = if phys_thick < 1.0 {
+                        color.w *= phys_thick.clamp(0.0, 1.0);
                         1.0
                     } else {
-                        thickness
+                        phys_thick
                     };
                     if color.w <= 0.001 {
                         continue;
@@ -1504,7 +1535,13 @@ impl UiRenderer {
                         0,
                     );
                     let idx_end = self.indices.len() as u32;
-                    Self::push_batch(&mut self.batches, GLYPH_ATLAS_TEX_ID, cmd.clip, idx_start, idx_end);
+                    Self::push_batch(
+                        &mut self.batches,
+                        GLYPH_ATLAS_TEX_ID,
+                        scaled_clip,
+                        idx_start,
+                        idx_end,
+                    );
                 }
                 UiCommandKind::TexturedRect {
                     min,
@@ -1517,13 +1554,18 @@ impl UiRenderer {
                     if texture_id.0 as usize >= tex_count {
                         continue;
                     }
+                    let smin = (min * ppp).round();
+                    let smax = (max * ppp).round();
+                    if smax.x <= smin.x || smax.y <= smin.y {
+                        continue;
+                    }
                     Self::push_quad(
                         &mut self.vertices,
                         &mut self.indices,
-                        min,
-                        Vec2::new(max.x, min.y),
-                        max,
-                        Vec2::new(min.x, max.y),
+                        smin,
+                        Vec2::new(smax.x, smin.y),
+                        smax,
+                        Vec2::new(smin.x, smax.y),
                         uv_min,
                         Vec2::new(uv_max.x, uv_min.y),
                         uv_max,
@@ -1532,7 +1574,7 @@ impl UiRenderer {
                         2,
                     );
                     let idx_end = self.indices.len() as u32;
-                    Self::push_batch(&mut self.batches, texture_id, cmd.clip, idx_start, idx_end);
+                    Self::push_batch(&mut self.batches, texture_id, scaled_clip, idx_start, idx_end);
                 }
                 UiCommandKind::Text {
                     pos,
@@ -1541,11 +1583,12 @@ impl UiRenderer {
                     text_start,
                     text_len,
                 } => {
+                    let phys_size = (size_px * ppp).clamp(MIN_TEXT_SIZE_PX, MAX_TEXT_SIZE_PX);
                     let text = &draw_list.text_arena[text_start..text_start + text_len];
-                    let (ascent, line_h) = self.atlas.line_height(size_px);
-                    let origin_x = pos.x.round();
+                    let (ascent, line_h) = self.atlas.line_height(phys_size);
+                    let origin_x = (pos.x * ppp).round();
                     let mut pen_x = origin_x;
-                    let mut baseline_y = (pos.y + ascent).round();
+                    let mut baseline_y = (pos.y * ppp + ascent).round();
 
                     for ch in text.chars() {
                         if ch == '\n' {
@@ -1556,7 +1599,7 @@ impl UiRenderer {
                         if ch == '\r' {
                             continue;
                         }
-                        let g = self.atlas.ensure_glyph(ch, size_px);
+                        let g = self.atlas.ensure_glyph(ch, phys_size);
                         if g.width > 0 && g.height > 0 {
                             let gx = pen_x.round() + g.xmin as f32;
                             let gy = baseline_y - g.ymin as f32 - g.height as f32;
@@ -1586,7 +1629,13 @@ impl UiRenderer {
                         pen_x += g.advance;
                     }
                     let idx_end = self.indices.len() as u32;
-                    Self::push_batch(&mut self.batches, GLYPH_ATLAS_TEX_ID, cmd.clip, idx_start, idx_end);
+                    Self::push_batch(
+                        &mut self.batches,
+                        GLYPH_ATLAS_TEX_ID,
+                        scaled_clip,
+                        idx_start,
+                        idx_end,
+                    );
                 }
             }
         }

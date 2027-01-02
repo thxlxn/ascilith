@@ -1,3 +1,4 @@
+use super::config::UpscaleFilter;
 use super::pipelines::Pipelines;
 use super::targets::{FrameTargets, ShadowResources};
 use crate::mesh::StaticMeshDraw;
@@ -426,7 +427,7 @@ pub(crate) fn run_post_passes(
     pipelines: &Pipelines,
     frame_view: &wgpu::TextureView,
     run_ascii: bool,
-    upscale_nearest: bool,
+    upscale_filter: Option<UpscaleFilter>,
 ) -> u32 {
     let mut draws = 0u32;
 
@@ -476,14 +477,14 @@ pub(crate) fn run_post_passes(
     }
 
     // Composite + ACES filmic tonemap + color grading + subtle grit:
-    // - At native scale (upscale_nearest == false): render straight to swapchain.
-    // - At retro render_scale < 1.0: render at internal scaled resolution, then blit with FilterMode::Nearest.
+    // - At native scale (upscale_filter == None): render straight to swapchain.
+    // - At fixed/scaled internal 3D resolution: render at internal size, then upscale cleanly.
     let composite_bg = if run_ascii {
         &targets.composite_ascii_bg
     } else {
         &targets.composite_scene_bg
     };
-    if upscale_nearest {
+    if let Some(filter) = upscale_filter {
         run_fullscreen_pass(
             encoder,
             "composite_pass_scaled",
@@ -492,13 +493,26 @@ pub(crate) fn run_post_passes(
             composite_bg,
         );
         draws += 1;
-        run_fullscreen_pass(
-            encoder,
-            "blit_nearest_pass",
-            frame_view,
-            &pipelines.blit,
-            &targets.blit_bg,
-        );
+        match filter {
+            UpscaleFilter::SharpNearest => {
+                run_fullscreen_pass(
+                    encoder,
+                    "blit_sharp_nearest_pass",
+                    frame_view,
+                    &pipelines.blit_sharp_nearest,
+                    &targets.blit_linear_bg,
+                );
+            }
+            UpscaleFilter::Nearest => {
+                run_fullscreen_pass(
+                    encoder,
+                    "blit_nearest_pass",
+                    frame_view,
+                    &pipelines.blit_nearest,
+                    &targets.blit_nearest_bg,
+                );
+            }
+        }
         draws += 1;
     } else {
         run_fullscreen_pass(

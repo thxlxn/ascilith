@@ -9,6 +9,114 @@ pub const MAX_INTERIOR_VOLUMES: usize = 64;
 /// Maximum number of independent cutaway opacity groups (`0` is always opaque).
 pub const MAX_CUTAWAY_GROUPS: usize = 32;
 
+/// Window presentation mode controlled by the application at startup and runtime.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum WindowMode {
+    /// Native borderless fullscreen window covering the active monitor.
+    #[default]
+    Borderless,
+    /// Resizable OS window sized in physical pixels.
+    Windowed,
+    /// Exclusive fullscreen using the monitor's best matching video mode (falls back to borderless).
+    Fullscreen,
+}
+
+/// Fixed internal 3D vertical resolution preset preserving the swapchain's native aspect ratio.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum RenderResolution {
+    /// 360p vertical height (e.g. `640x360` at 16:9).
+    P360,
+    /// 480p vertical height (e.g. `853x480` at 16:9).
+    P480,
+    /// 540p vertical height (e.g. `960x540` at 16:9) — default crisp PS1/retro density.
+    #[default]
+    P540,
+    /// 720p vertical height (e.g. `1280x720` at 16:9).
+    P720,
+    /// Full native physical swapchain resolution (`1:1`).
+    Native,
+}
+
+impl RenderResolution {
+    /// Ordered list of all supported resolution presets.
+    pub const ALL: [Self; 5] = [
+        Self::P360,
+        Self::P480,
+        Self::P540,
+        Self::P720,
+        Self::Native,
+    ];
+
+    /// Target vertical pixel height for fixed-height presets, or `None` for [`Self::Native`].
+    pub fn target_height(self) -> Option<u32> {
+        match self {
+            Self::P360 => Some(360),
+            Self::P480 => Some(480),
+            Self::P540 => Some(540),
+            Self::P720 => Some(720),
+            Self::Native => None,
+        }
+    }
+
+    /// Computes aspect-preserving internal 3D target dimensions `(width, height)` for a swapchain
+    /// of `(swapchain_w, swapchain_h)` physical pixels, never exceeding native dimensions.
+    pub fn resolve_dimensions(self, swapchain_w: u32, swapchain_h: u32) -> (u32, u32) {
+        let sw = swapchain_w.max(1);
+        let sh = swapchain_h.max(1);
+        match self.target_height() {
+            Some(h) => {
+                let internal_h = h.min(sh);
+                let aspect = sw as f32 / sh as f32;
+                let internal_w = ((internal_h as f32 * aspect).round() as u32).clamp(1, sw);
+                (internal_w, internal_h)
+            }
+            None => (sw, sh),
+        }
+    }
+}
+
+/// Upscaling filter used when blitting the internal 3D buffer to the native physical swapchain.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpscaleFilter {
+    /// Anti-aliased sharp-bilinear upscale: crisp square pixels with zero fractional-scale shimmer,
+    /// identical to pure nearest-neighbor on exact integer scale factors.
+    #[default]
+    SharpNearest,
+    /// Raw nearest-neighbor point sampling.
+    Nearest,
+}
+
+/// Startup and live runtime display configuration for window mode, VSync, internal 3D resolution,
+/// and upscale filtering.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DisplayConfig {
+    /// Active window presentation mode (`Borderless`, `Windowed`, or `Fullscreen`).
+    pub window_mode: WindowMode,
+    /// Physical window width in pixels used in [`WindowMode::Windowed`].
+    pub window_width: u32,
+    /// Physical window height in pixels used in [`WindowMode::Windowed`].
+    pub window_height: u32,
+    /// Vertical synchronization toggle (`AutoVsync` vs. `AutoNoVsync`/`Immediate`/`Mailbox`).
+    pub vsync: bool,
+    /// Internal 3D scene vertical resolution preset (`360p`..=`720p` or `Native`).
+    pub render_resolution: RenderResolution,
+    /// Upscale filter applied when blitting internal 3D output up to the native swapchain.
+    pub upscale_filter: UpscaleFilter,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        Self {
+            window_mode: WindowMode::Borderless,
+            window_width: 1600,
+            window_height: 900,
+            vsync: true,
+            render_resolution: RenderResolution::P540,
+            upscale_filter: UpscaleFilter::SharpNearest,
+        }
+    }
+}
+
 /// Camera-to-target capsule cutaway configuration for seeing through occluding foreground geometry.
 #[derive(Copy, Clone, Debug)]
 pub struct CutawayConfig {
@@ -937,5 +1045,23 @@ mod tests {
         let p = PostFxConfig::default();
         assert_eq!(p.cell_bg_fill, 0.62);
         assert_eq!(p.glyph_contrast, 1.15);
+    }
+
+    #[test]
+    fn render_resolution_preserves_aspect_across_monitors_and_never_upscales_internal() {
+        // 16:9 monitors at 540p -> exact 960x540
+        assert_eq!(RenderResolution::P540.resolve_dimensions(1920, 1080), (960, 540));
+        assert_eq!(RenderResolution::P540.resolve_dimensions(2560, 1440), (960, 540));
+        assert_eq!(RenderResolution::P540.resolve_dimensions(3840, 2160), (960, 540));
+        // 21:9 ultrawide monitors at 540p -> wider internal width, zero stretching
+        assert_eq!(RenderResolution::P540.resolve_dimensions(3440, 1440), (1290, 540));
+        assert_eq!(RenderResolution::P540.resolve_dimensions(2560, 1080), (1280, 540));
+        // 16:10 monitor at 540p
+        assert_eq!(RenderResolution::P540.resolve_dimensions(1920, 1200), (864, 540));
+        // Presets clamp cleanly to swapchain size when window is smaller than preset height
+        assert_eq!(RenderResolution::P720.resolve_dimensions(640, 360), (640, 360));
+        assert_eq!(RenderResolution::P360.resolve_dimensions(2560, 1440), (640, 360));
+        assert_eq!(RenderResolution::P480.resolve_dimensions(2560, 1440), (853, 480));
+        assert_eq!(RenderResolution::Native.resolve_dimensions(3440, 1440), (3440, 1440));
     }
 }

@@ -4,8 +4,9 @@ mod pipelines;
 pub(crate) mod targets;
 
 pub use config::{
-    AtmosphereConfig, CameraOverride, CutawayConfig, EnvironmentConfig, FrameParams, FrameStats,
-    InteriorVolume, PostFxConfig, StatusFxConfig, MAX_CUTAWAY_GROUPS, MAX_INTERIOR_VOLUMES,
+    AtmosphereConfig, CameraOverride, CutawayConfig, DisplayConfig, EnvironmentConfig, FrameParams,
+    FrameStats, InteriorVolume, PostFxConfig, RenderResolution, StatusFxConfig, UpscaleFilter,
+    WindowMode, MAX_CUTAWAY_GROUPS, MAX_INTERIOR_VOLUMES,
 };
 pub(crate) use config::{pack_cutaway_flags, PostUniforms, SceneFrameData, SceneUniforms};
 pub use targets::{DIR_SHADOW_SIZE, POINT_SHADOW_SIZE, SPOT_SHADOW_SIZE};
@@ -42,7 +43,72 @@ use targets::{
 };
 use wgpu::util::DeviceExt;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::window::{CursorGrabMode, Window};
+use winit::monitor::{MonitorHandle, VideoModeHandle};
+use winit::window::{CursorGrabMode, Fullscreen, Window};
+
+pub(crate) fn select_present_mode(
+    supported: &[wgpu::PresentMode],
+    vsync: bool,
+) -> wgpu::PresentMode {
+    let prefs: &[wgpu::PresentMode] = if vsync {
+        &[
+            wgpu::PresentMode::AutoVsync,
+            wgpu::PresentMode::Fifo,
+            wgpu::PresentMode::FifoRelaxed,
+        ]
+    } else {
+        &[
+            wgpu::PresentMode::AutoNoVsync,
+            wgpu::PresentMode::Immediate,
+            wgpu::PresentMode::Mailbox,
+            wgpu::PresentMode::FifoRelaxed,
+            wgpu::PresentMode::Fifo,
+        ]
+    };
+    for &mode in prefs {
+        if supported.contains(&mode) {
+            return mode;
+        }
+    }
+    supported.first().copied().unwrap_or(wgpu::PresentMode::Fifo)
+}
+
+pub(crate) fn best_exclusive_video_mode(monitor: &MonitorHandle) -> Option<VideoModeHandle> {
+    let native = monitor.size();
+    let mut best_native: Option<VideoModeHandle> = None;
+    let mut best_any: Option<VideoModeHandle> = None;
+
+    for mode in monitor.video_modes() {
+        let size = mode.size();
+        let rate = mode.refresh_rate_millihertz();
+        let depth = mode.bit_depth();
+        if size == native {
+            let replace = match &best_native {
+                None => true,
+                Some(cur) => {
+                    (rate, depth) > (cur.refresh_rate_millihertz(), cur.bit_depth())
+                }
+            };
+            if replace {
+                best_native = Some(mode);
+            }
+        } else {
+            let area = size.width as u64 * size.height as u64;
+            let replace = match &best_any {
+                None => true,
+                Some(cur) => {
+                    let cur_area = cur.size().width as u64 * cur.size().height as u64;
+                    (area, rate, depth)
+                        > (cur_area, cur.refresh_rate_millihertz(), cur.bit_depth())
+                }
+            };
+            if replace {
+                best_any = Some(mode);
+            }
+        }
+    }
+    best_native.or(best_any)
+}
 
 const INITIAL_PROP_INSTANCE_CAPACITY: usize = 256;
 const INITIAL_STATIC_DRAW_CAPACITY: usize = 32;
@@ -319,6 +385,13 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    supported_present_modes: Vec<wgpu::PresentMode>,
+    window_mode: WindowMode,
+    windowed_size: (u32, u32),
+    vsync: bool,
+    render_resolution: Option<RenderResolution>,
+    upscale_filter: UpscaleFilter,
+    ui_scale: f32,
     layouts: Layouts,
     linear_sampler: wgpu::Sampler,
     nearest_sampler: wgpu::Sampler,
@@ -388,7 +461,10 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub(crate) async fn new(window: Arc<Window>) -> Self {
+    pub(crate) async fn new_with_display(
+        window: Arc<Window>,
+        initial_display: Option<DisplayConfig>,
+    ) -> Self {
         let size = window.inner_size();
         let instance = wgpu::Instance::default();
         let surface = instance
@@ -422,7 +498,22 @@ impl Renderer {
         }) {
             config.format = srgb_fmt;
         }
+        let supported_present_modes = caps.present_modes.clone();
+        let vsync = initial_display.map_or(true, |d| d.vsync);
+        config.present_mode = select_present_mode(&supported_present_modes, vsync);
         surface.configure(&device, &config);
+
+        let window_mode = initial_display.map_or(WindowMode::Windowed, |d| d.window_mode);
+        let windowed_size = initial_display.map_or(
+            (size.width.max(320), size.height.max(240)),
+            |d| (d.window_width.max(320), d.window_height.max(240)),
+        );
+        let render_resolution = initial_display.map(|d| d.render_resolution);
+        let upscale_filter = initial_display.map_or(UpscaleFilter::SharpNearest, |d| d.upscale_filter);
+        let (initial_target_w, initial_target_h) = match render_resolution {
+            Some(res) => res.resolve_dimensions(config.width, config.height),
+            None => (config.width, config.height),
+        };
 
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("linear_sampler"),
@@ -460,8 +551,8 @@ impl Renderer {
         let shadow = ShadowResources::new(&device, &layouts.shadow_bgl);
 
         let initial_scale = FontAtlas::compute_auto_scale_for_zoom(
-            config.width,
-            config.height,
+            initial_target_w,
+            initial_target_h,
             window.scale_factor(),
             1.0,
         );
@@ -471,8 +562,8 @@ impl Renderer {
         atlas.prewarm_zoom_range(
             &device,
             &queue,
-            config.width,
-            config.height,
+            initial_target_w,
+            initial_target_h,
             window.scale_factor(),
         );
 
@@ -500,8 +591,8 @@ impl Renderer {
         let targets = FrameTargets::new(
             &device,
             &layouts,
-            config.width,
-            config.height,
+            initial_target_w,
+            initial_target_h,
             &TargetBuffers {
                 atlas_view: &atlas.view,
                 cell_dims: (atlas.params.cell_w, atlas.params.cell_h),
@@ -642,6 +733,13 @@ impl Renderer {
             device,
             queue,
             config,
+            supported_present_modes,
+            window_mode,
+            windowed_size,
+            vsync,
+            render_resolution,
+            upscale_filter,
+            ui_scale: 1.0,
             layouts,
             linear_sampler,
             nearest_sampler,
@@ -773,9 +871,188 @@ impl Renderer {
         (self.config.width, self.config.height)
     }
 
-    /// Current internal 3D/post render target dimensions `(width, height)` after `render_scale`.
+    /// Current OS monitor DPI scale factor (`window.scale_factor()`).
+    pub fn window_scale_factor(&self) -> f64 {
+        self.window.scale_factor()
+    }
+
+    /// Active user UI scale multiplier (`0.75..=1.50`), multiplied on top of monitor DPI.
+    pub fn ui_scale(&self) -> f32 {
+        self.ui_scale
+    }
+
+    /// Sets the user UI scale multiplier (`0.75..=1.50`), applied on top of `window.scale_factor()`.
+    pub fn set_ui_scale(&mut self, scale: f32) {
+        self.ui_scale = if scale.is_finite() {
+            scale.clamp(0.75, 1.50)
+        } else {
+            1.0
+        };
+    }
+
+    /// Effective UI pixels-per-point (`window.scale_factor() * ui_scale`).
+    pub fn ui_pixels_per_point(&self) -> f32 {
+        let dpi = (self.window.scale_factor() as f32).clamp(0.5, 4.0);
+        (dpi * self.ui_scale).clamp(0.5, 4.0)
+    }
+
+    /// Logical UI viewport size `(width, height)` in UI points (`physical_size / ui_pixels_per_point()`).
+    pub fn ui_viewport_size(&self) -> (f32, f32) {
+        let ppp = self.ui_pixels_per_point();
+        (
+            self.config.width.max(1) as f32 / ppp,
+            self.config.height.max(1) as f32 / ppp,
+        )
+    }
+
+    /// Current internal 3D/post render target dimensions `(width, height)` in physical pixels.
     pub fn internal_render_size(&self) -> (u32, u32) {
         (self.targets.width, self.targets.height)
+    }
+
+    /// Returns the active [`WindowMode`].
+    pub fn window_mode(&self) -> WindowMode {
+        self.window_mode
+    }
+
+    /// Returns the configured physical window size used in [`WindowMode::Windowed`].
+    pub fn windowed_size(&self) -> (u32, u32) {
+        self.windowed_size
+    }
+
+    /// Returns `true` when vertical synchronization is enabled.
+    pub fn vsync(&self) -> bool {
+        self.vsync
+    }
+
+    /// Returns the active fixed-height [`RenderResolution`], if configured.
+    pub fn render_resolution(&self) -> Option<RenderResolution> {
+        self.render_resolution
+    }
+
+    /// Returns the active [`UpscaleFilter`].
+    pub fn upscale_filter(&self) -> UpscaleFilter {
+        self.upscale_filter
+    }
+
+    fn resolve_internal_target_size(&self, fallback_scale: f32) -> (u32, u32) {
+        match self.render_resolution {
+            Some(res) => res.resolve_dimensions(self.config.width, self.config.height),
+            None => scaled_target_dims(self.config.width, self.config.height, fallback_scale),
+        }
+    }
+
+    /// Applies a complete [`DisplayConfig`] live at runtime (window mode, windowed size, VSync,
+    /// internal 3D resolution, and upscale filter).
+    pub fn apply_display_config(&mut self, cfg: DisplayConfig) {
+        self.set_window_mode(cfg.window_mode, (cfg.window_width, cfg.window_height));
+        self.set_vsync(cfg.vsync);
+        self.set_upscale_filter(cfg.upscale_filter);
+        self.set_render_resolution(cfg.render_resolution);
+    }
+
+    /// Switches window presentation mode live at runtime (`Borderless`, `Windowed`, or `Fullscreen`).
+    ///
+    /// In [`WindowMode::Windowed`], requests `windowed_size` in physical pixels.
+    /// In [`WindowMode::Fullscreen`], selects the best matching exclusive video mode on the current
+    /// monitor and gracefully falls back to [`WindowMode::Borderless`] if exclusive mode is unavailable.
+    pub fn set_window_mode(&mut self, mode: WindowMode, windowed_size: (u32, u32)) {
+        let clamped_size = (windowed_size.0.clamp(320, 7680), windowed_size.1.clamp(240, 4320));
+        let mode_changed = self.window_mode != mode;
+        let size_changed = self.windowed_size != clamped_size;
+        if !mode_changed && (mode != WindowMode::Windowed || !size_changed) {
+            return;
+        }
+        self.windowed_size = clamped_size;
+
+        match mode {
+            WindowMode::Borderless => {
+                if mode_changed || self.window.fullscreen().is_none() {
+                    self.window
+                        .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                }
+                self.window_mode = WindowMode::Borderless;
+            }
+            WindowMode::Windowed => {
+                if self.window.fullscreen().is_some() {
+                    self.window.set_fullscreen(None);
+                }
+                if mode_changed || size_changed {
+                    let _ = self.window.request_inner_size(PhysicalSize::new(
+                        clamped_size.0,
+                        clamped_size.1,
+                    ));
+                }
+                self.window_mode = WindowMode::Windowed;
+            }
+            WindowMode::Fullscreen => {
+                if mode_changed || !matches!(self.window.fullscreen(), Some(Fullscreen::Exclusive(_))) {
+                    let exclusive = self
+                        .window
+                        .current_monitor()
+                        .or_else(|| self.window.primary_monitor())
+                        .and_then(|m| best_exclusive_video_mode(&m));
+                    if let Some(video_mode) = exclusive {
+                        self.window
+                            .set_fullscreen(Some(Fullscreen::Exclusive(video_mode)));
+                    } else {
+                        self.window
+                            .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                    }
+                }
+                self.window_mode = WindowMode::Fullscreen;
+            }
+        }
+
+        // Sync swapchain immediately if the OS applied the new physical size synchronously.
+        let cur = self.window.inner_size();
+        if cur.width > 0
+            && cur.height > 0
+            && (cur.width != self.config.width || cur.height != self.config.height)
+        {
+            self.resize(cur);
+        } else {
+            self.window.request_redraw();
+        }
+    }
+
+    /// Toggles quickly between [`WindowMode::Borderless`] and [`WindowMode::Windowed`]
+    /// (standard `Alt+Enter` behavior) and returns the resulting [`WindowMode`].
+    pub fn toggle_borderless_windowed(&mut self) -> WindowMode {
+        let next = match self.window_mode {
+            WindowMode::Windowed => WindowMode::Borderless,
+            WindowMode::Borderless | WindowMode::Fullscreen => WindowMode::Windowed,
+        };
+        let win_size = self.windowed_size;
+        self.set_window_mode(next, win_size);
+        self.window_mode
+    }
+
+    /// Enables or disables VSync live by reconfiguring the `wgpu` surface present mode.
+    pub fn set_vsync(&mut self, enabled: bool) {
+        self.vsync = enabled;
+        let next_mode = select_present_mode(&self.supported_present_modes, enabled);
+        if self.config.present_mode != next_mode {
+            self.config.present_mode = next_mode;
+            if self.config.width > 0 && self.config.height > 0 {
+                self.surface.configure(&self.device, &self.config);
+            }
+        }
+    }
+
+    /// Sets the fixed-height internal 3D [`RenderResolution`] and reallocates 3D targets cleanly
+    /// if the resolved internal pixel dimensions changed.
+    pub fn set_render_resolution(&mut self, resolution: RenderResolution) {
+        self.render_resolution = Some(resolution);
+        let (target_w, target_h) = resolution.resolve_dimensions(self.config.width, self.config.height);
+        if self.targets.width != target_w || self.targets.height != target_h {
+            self.rebuild_frame_targets(target_w, target_h, true);
+        }
+    }
+
+    /// Sets the [`UpscaleFilter`] used when blitting the internal 3D scene up to the native swapchain.
+    pub fn set_upscale_filter(&mut self, filter: UpscaleFilter) {
+        self.upscale_filter = filter;
     }
 
     fn rebuild_frame_targets(&mut self, target_w: u32, target_h: u32, prewarm_ascii: bool) {
@@ -964,9 +1241,10 @@ impl Renderer {
         self.ui_renderer.set_font(FontSource::Path(path.as_ref()))
     }
 
-    /// Measures UI text bounds in fixed screen pixels using the active UI font.
+    /// Measures UI text bounds in logical UI points using the active UI font and DPI/UI scale.
     pub fn measure_ui_text(&self, size_px: f32, text: &str) -> Vec2 {
-        self.ui_renderer.measure_text(size_px, text)
+        self.ui_renderer
+            .measure_text_scaled(size_px, text, self.ui_pixels_per_point())
     }
 
     /// Registers a custom RGBA8 texture for rendering via [`UiDrawList::textured_rect`].
@@ -1536,7 +1814,7 @@ impl Renderer {
             &self.pipelines,
             &preview.output_view,
             apply_ascii,
-            false,
+            None,
         );
 
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -1547,9 +1825,21 @@ impl Renderer {
             self.config.width = new_size.width;
             self.config.height = new_size.height;
             self.surface.configure(&self.device, &self.config);
-            let (target_w, target_h) =
-                scaled_target_dims(new_size.width, new_size.height, self.render_scale);
+            let (target_w, target_h) = self.resolve_internal_target_size(self.render_scale);
             self.rebuild_frame_targets(target_w, target_h, true);
+            self.window.request_redraw();
+        }
+    }
+
+    pub(crate) fn on_scale_factor_changed(&mut self) {
+        let cur = self.window.inner_size();
+        if cur.width > 0
+            && cur.height > 0
+            && (cur.width != self.config.width || cur.height != self.config.height)
+        {
+            self.resize(cur);
+        } else {
+            self.refresh_auto_ascii_scale();
             self.window.request_redraw();
         }
     }
@@ -1759,8 +2049,12 @@ impl Renderer {
         vfx: &VfxDrawList,
         ui: &UiDrawList,
     ) {
-        if self.is_minimized() {
+        let cur_size = self.window.inner_size();
+        if cur_size.width == 0 || cur_size.height == 0 {
             return;
+        }
+        if cur_size.width != self.config.width || cur_size.height != self.config.height {
+            self.resize(cur_size);
         }
         let req_scale = if frame_params.render_scale.is_finite() {
             frame_params.render_scale.clamp(0.5, 1.0)
@@ -1768,12 +2062,15 @@ impl Renderer {
             1.0
         };
         self.render_scale = req_scale;
-        let (target_w, target_h) =
-            scaled_target_dims(self.config.width, self.config.height, req_scale);
+        let (target_w, target_h) = self.resolve_internal_target_size(req_scale);
         if self.targets.width != target_w || self.targets.height != target_h {
             self.rebuild_frame_targets(target_w, target_h, false);
         }
-        let upscale_nearest = target_w != self.config.width || target_h != self.config.height;
+        let upscale_filter = if target_w != self.config.width || target_h != self.config.height {
+            Some(self.upscale_filter)
+        } else {
+            None
+        };
 
         let aspect = self.config.width as f32 / self.config.height as f32;
         let cam = resolve_camera(frame_params, aspect);
@@ -2417,17 +2714,18 @@ impl Renderer {
             },
         );
 
-        // Passes 2-4: (Optional ASCII visor) -> HDR Bloom -> Composite + ACES + Grit (-> Nearest Blit if scaled) -> swapchain
+        // Passes 2-4: (Optional ASCII visor) -> HDR Bloom -> Composite + ACES + Grit (-> Upscale Blit if scaled) -> swapchain
         let post_draw_calls = run_post_passes(
             &mut encoder,
             &self.targets,
             &self.pipelines,
             &frame_view,
             run_ascii,
-            upscale_nearest,
+            upscale_filter,
         );
 
         // Pass 5: Crisp native-resolution 2D UI & text overlay directly onto swapchain
+        let ui_ppp = self.ui_pixels_per_point();
         self.ui_renderer.prepare(
             &self.device,
             &self.queue,
@@ -2435,6 +2733,7 @@ impl Renderer {
             ui,
             (self.config.width, self.config.height),
             self.config.format,
+            ui_ppp,
         );
         let ui_draw_calls = run_ui_pass(
             &mut encoder,
@@ -2776,6 +3075,7 @@ mod tests {
             &ui_list,
             (width, height),
             surface_format,
+            1.25,
         );
 
         let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -2839,16 +3139,20 @@ mod tests {
 
         // Validate both the bypassed default 3D post path and the optional ASCII visor path at 1.0 scale.
         let direct_post_draws =
-            run_post_passes(&mut encoder, &targets, &pipelines, &output_view, false, false);
+            run_post_passes(&mut encoder, &targets, &pipelines, &output_view, false, None);
         assert_eq!(direct_post_draws, 8);
         let ascii_post_draws =
-            run_post_passes(&mut encoder, &targets, &pipelines, &output_view, true, false);
+            run_post_passes(&mut encoder, &targets, &pipelines, &output_view, true, None);
         assert_eq!(ascii_post_draws, 9);
         let ui_draws = run_ui_pass(&mut encoder, &output_view, (width, height), &pipelines.ui, &ui_renderer);
         assert!(ui_draws >= 1);
 
-        // Dynamically switch render_scale: 1.0 -> 0.70 -> 0.50 -> 1.0 and validate scaled scene/post + nearest blit + native UI.
-        for scale in [0.70_f32, 0.50_f32, 1.0_f32] {
+        // Dynamically switch internal resolution & validate both SharpNearest and Nearest blit passes + native UI.
+        for (scale, filter) in [
+            (0.70_f32, UpscaleFilter::SharpNearest),
+            (0.50_f32, UpscaleFilter::Nearest),
+            (1.0_f32, UpscaleFilter::SharpNearest),
+        ] {
             let (rw, rh) = scaled_target_dims(width, height, scale);
             targets = FrameTargets::new(
                 &device,
@@ -2887,10 +3191,14 @@ mod tests {
                 },
             );
             assert_eq!(s_draws, 2);
-            let upscale = rw != width || rh != height;
+            let upscale = if rw != width || rh != height {
+                Some(filter)
+            } else {
+                None
+            };
             let p_draws =
                 run_post_passes(&mut encoder, &targets, &pipelines, &output_view, false, upscale);
-            assert_eq!(p_draws, if upscale { 9 } else { 8 });
+            assert_eq!(p_draws, if upscale.is_some() { 9 } else { 8 });
             let u_draws =
                 run_ui_pass(&mut encoder, &output_view, (width, height), &pipelines.ui, &ui_renderer);
             assert!(u_draws >= 1);

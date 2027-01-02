@@ -35,17 +35,19 @@ pub mod vfx;
 pub mod visibility;
 
 pub use glam;
+pub use renderer::{DisplayConfig, RenderResolution, UpscaleFilter, WindowMode};
 pub use winit::event::MouseButton;
 pub use winit::keyboard::KeyCode;
 
 use input::InputState;
-use renderer::Renderer;
+use renderer::{best_exclusive_video_mode, Renderer};
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
 use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 /// Per-frame mutable engine handles and timing data passed to [`GameApp::update`].
 pub struct EngineContext<'a> {
@@ -60,9 +62,24 @@ pub struct EngineContext<'a> {
 }
 
 impl EngineContext<'_> {
-    /// Returns the current swapchain viewport dimensions `(width, height)` in pixels.
+    /// Returns the current swapchain viewport dimensions `(width, height)` in physical pixels.
     pub fn viewport_size(&self) -> (u32, u32) {
         self.renderer.viewport_size()
+    }
+
+    /// Returns the effective UI pixels-per-point (`window.scale_factor() * ui_scale`).
+    pub fn ui_pixels_per_point(&self) -> f32 {
+        self.renderer.ui_pixels_per_point()
+    }
+
+    /// Returns the logical UI viewport dimensions `(width, height)` in UI points.
+    pub fn ui_viewport_size(&self) -> (f32, f32) {
+        self.renderer.ui_viewport_size()
+    }
+
+    /// Returns the cursor position converted into logical UI points, or `None` if outside the window.
+    pub fn ui_cursor_pos(&self) -> Option<glam::Vec2> {
+        self.input.cursor_pos_scaled(self.renderer.ui_pixels_per_point())
     }
 
     /// Locks and hides the OS cursor (`CursorGrabMode::Locked`, fallback `Confined`),
@@ -94,6 +111,7 @@ pub trait GameApp: Sized {
 
 struct Runner<G: GameApp> {
     title: String,
+    initial_display: Option<DisplayConfig>,
     renderer: Option<Renderer>,
     game: Option<G>,
     input: InputState,
@@ -104,9 +122,31 @@ struct Runner<G: GameApp> {
 impl<G: GameApp> ApplicationHandler for Runner<G> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.renderer.is_none() {
-            let attrs = Window::default_attributes().with_title(&self.title);
+            let mut attrs = Window::default_attributes().with_title(&self.title);
+            if let Some(cfg) = self.initial_display {
+                match cfg.window_mode {
+                    WindowMode::Borderless => {
+                        attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+                    }
+                    WindowMode::Windowed => {
+                        attrs = attrs.with_inner_size(PhysicalSize::new(
+                            cfg.window_width.clamp(320, 7680),
+                            cfg.window_height.clamp(240, 4320),
+                        ));
+                    }
+                    WindowMode::Fullscreen => {
+                        let fs = event_loop
+                            .primary_monitor()
+                            .and_then(|m| best_exclusive_video_mode(&m))
+                            .map(Fullscreen::Exclusive)
+                            .unwrap_or(Fullscreen::Borderless(None));
+                        attrs = attrs.with_fullscreen(Some(fs));
+                    }
+                }
+            }
             let window = Arc::new(event_loop.create_window(attrs).unwrap());
-            let mut renderer = pollster::block_on(Renderer::new(window));
+            let mut renderer =
+                pollster::block_on(Renderer::new_with_display(window, self.initial_display));
             let game = G::init(&mut renderer);
             renderer.window().request_redraw();
             let now = Instant::now();
@@ -127,7 +167,7 @@ impl<G: GameApp> ApplicationHandler for Runner<G> {
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.refresh_auto_ascii_scale();
+                    renderer.on_scale_factor_changed();
                 }
             }
             WindowEvent::Focused(focused) => {
@@ -214,6 +254,24 @@ pub fn run<G: GameApp>(title: impl Into<String>) {
     let now = Instant::now();
     let mut runner = Runner::<G> {
         title: title.into(),
+        initial_display: None,
+        renderer: None,
+        game: None,
+        input: InputState::default(),
+        start_time: now,
+        last_frame: now,
+    };
+    event_loop.run_app(&mut runner).unwrap();
+}
+
+/// Opens a window configured with [`DisplayConfig`] (e.g., native borderless fullscreen at
+/// startup, fixed-height internal 3D resolution, and VSync) and runs the [`GameApp`] event loop.
+pub fn run_with_display<G: GameApp>(title: impl Into<String>, display: DisplayConfig) {
+    let event_loop = EventLoop::new().unwrap();
+    let now = Instant::now();
+    let mut runner = Runner::<G> {
+        title: title.into(),
+        initial_display: Some(display),
         renderer: None,
         game: None,
         input: InputState::default(),

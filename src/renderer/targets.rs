@@ -467,7 +467,8 @@ pub(crate) struct FrameTargets {
     pub blur_v_bg: wgpu::BindGroup,
     pub composite_scene_bg: wgpu::BindGroup,
     pub composite_ascii_bg: wgpu::BindGroup,
-    pub blit_bg: wgpu::BindGroup,
+    pub blit_nearest_bg: wgpu::BindGroup,
+    pub blit_linear_bg: wgpu::BindGroup,
 }
 
 fn create_tex_view(
@@ -620,7 +621,10 @@ impl FrameTargets {
             make_single("extract_ascii_bg", &ascii_view, buffers.linear_sampler);
         let blur_h_bg = make_single("blur_h_bg", &bloom_a_view, buffers.linear_sampler);
         let blur_v_bg = make_single("blur_v_bg", &bloom_b_view, buffers.linear_sampler);
-        let blit_bg = make_single("blit_nearest_bg", &post_output_view, buffers.nearest_sampler);
+        let blit_nearest_bg =
+            make_single("blit_nearest_bg", &post_output_view, buffers.nearest_sampler);
+        let blit_linear_bg =
+            make_single("blit_linear_bg", &post_output_view, buffers.linear_sampler);
 
         let make_composite = |label: &str, view: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -668,7 +672,8 @@ impl FrameTargets {
             blur_v_bg,
             composite_scene_bg,
             composite_ascii_bg,
-            blit_bg,
+            blit_nearest_bg,
+            blit_linear_bg,
         }
     }
 

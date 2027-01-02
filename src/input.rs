@@ -88,6 +88,16 @@ impl InputState {
         self.cursor_pos
     }
 
+    /// Current cursor position converted to logical UI points for `pixels_per_point`.
+    pub fn cursor_pos_scaled(&self, pixels_per_point: f32) -> Option<Vec2> {
+        let ppp = if pixels_per_point.is_finite() {
+            pixels_per_point.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        self.cursor_pos.map(|p| p / ppp)
+    }
+
     /// Accumulated cursor movement delta in physical pixels for this frame.
     pub fn mouse_delta(&self) -> Vec2 {
         self.mouse_delta

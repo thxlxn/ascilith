@@ -254,3 +254,19 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
 fn fs_blit(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(textureSample(src_tex, lin_sampler, in.uv).rgb, 1.0);
 }
+
+@fragment
+fn fs_blit_sharp_nearest(in: VsOut) -> @location(0) vec4<f32> {
+    let tex_size = vec2<f32>(textureDimensions(src_tex));
+    let texel = in.uv * tex_size;
+    let fw = max(fwidth(texel), vec2<f32>(1e-5));
+    let boundary = floor(texel + vec2<f32>(0.5));
+    let alpha = clamp((texel - boundary) / fw + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+    let sample_texel = clamp(
+        boundary - vec2<f32>(0.5) + alpha,
+        vec2<f32>(0.5),
+        tex_size - vec2<f32>(0.5),
+    );
+    let sample_uv = sample_texel / tex_size;
+    return vec4<f32>(textureSample(src_tex, lin_sampler, sample_uv).rgb, 1.0);
+}
